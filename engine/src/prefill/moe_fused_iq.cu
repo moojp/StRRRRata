@@ -1817,6 +1817,12 @@ typedef int nw_i4 __attribute__((ext_vector_type(4)));
 typedef int nw_i2 __attribute__((ext_vector_type(2)));
 typedef int nw_i8 __attribute__((ext_vector_type(8)));
 constexpr int NW_ROWS = 128;
+// For tiny IQ4_NL activations or residuals, 127 / peak can exceed FLT_MAX.
+// Scale both operands by the same exact power of two before computing codes.
+__device__ __forceinline__ float iq4nl_quant_boost(float peak) {
+    return peak < 0x1p-120f ? 0x1p64f : 1.0f;
+}
+
 constexpr int NW_THREADS = 256;
 
 // one A / B fragment: gfx11 16 int8 per lane (uint4), gfx12 8 (uint2)
@@ -2090,13 +2096,14 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                     float am = 0.0f;
 #pragma unroll 8
                     for (int j = 0; j < 32; ++j) am = fmaxf(am, fabsf(hs[r][32 * hh + j]));
-                    const float inv = am > 0.0f ? 127.0f / am : 0.0f;
+                    const float boost = RESIDUAL ? iq4nl_quant_boost(am) : 1.0f;
+                    const float inv = am > 0.0f ? 127.0f / (am * boost) : 0.0f;
                     uint8_t* o = out + (size_t) (row0 + r) * H_ROW_BYTES + (size_t) fb * AB;
                     uint32_t wd[8] = {};
                     int csum = 0;
 #pragma unroll
                     for (int j = 0; j < 32; ++j) {
-                        const int c = __float2int_rn(hs[r][32 * hh + j] * inv);
+                        const int c = __float2int_rn((hs[r][32 * hh + j] * boost) * inv);
                         csum += c;
                         wd[j >> 2] |= (uint32_t) (uint8_t) (int8_t) c << (8 * (j & 3));
                     }
@@ -2113,10 +2120,11 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                             delta[j] = hs[r][32 * hh + j] - (am / 127.f) * code;
                             peak = fmaxf(peak, fabsf(delta[j]));
                         }
-                        const float inv_delta = peak > 0 ? 127.f / peak : 0.f;
+                        const float delta_boost = iq4nl_quant_boost(peak);
+                        const float inv_delta = peak > 0 ? 127.f / (peak * delta_boost) : 0.f;
                         int sum = 0;
                         for (int j = 0; j < 32; ++j) {
-                            const int code = __float2int_rn(delta[j] * inv_delta);
+                            const int code = __float2int_rn((delta[j] * delta_boost) * inv_delta);
                             residual_block[32 * hh + j] = (uint8_t) (int8_t) code;
                             sum += code;
                         }
