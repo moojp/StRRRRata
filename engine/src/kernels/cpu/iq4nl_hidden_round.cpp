@@ -164,6 +164,9 @@ bool iq4nl_gpu_hidden_quant_residual(const float* x, void* primary_out, void* re
                                   use_grid, f16_scale[j], dgrp + block_size * j);
         }
     }
-    return iq4nl_gpu_hidden_quant(delta, residual_out);
+    alignas(32) uint8_t tmp_res[20 * block_bytes];
+    if (!iq4nl_gpu_hidden_quant(delta, tmp_res)) return false;
+    std::memcpy(residual_out, tmp_res, sizeof(tmp_res));
+    return true;
 }
 }  // namespace strata::kernels::cpu
