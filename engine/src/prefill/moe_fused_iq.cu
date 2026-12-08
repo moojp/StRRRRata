@@ -3889,10 +3889,37 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                                                           (int64_t) d.sms * (occ_d ? occ_blocks(d.w12, g.d_type, false) : wgp_blocks(d.occ)));
         const uint8_t* xa8 = (const uint8_t*) xa;
         uint8_t* ha8 = (uint8_t*) ha;
-        uint8_t* extra=nullptr;
+        uint8_t* extra = nullptr;
         if (strata::kernels::iq4nl_hidden_residual_enabled() && d.w12 && kMoeEmbd==2560 && kMoeFF==640 && g.d_type==T_IQ4_NL && !g_rot_on && (g.gu_type==T_IQ3_XXS || g.gu_type==T_IQ3_S || g.gu_type==T_IQ2_S || g.gu_type==T_IQ4_XS)) {
-            static const bool note=[] {std::fprintf(stderr,"IQ4NL residual active: GPU prefill\n");return true;}(); (void)note;
-            ck(hipMallocAsync((void**)&extra,(size_t)n*H_ROW_BYTES,s),"prefill residual workspace");
+            static const bool note=[] {std::fprintf(stderr,"IQ4NL residual active: GPU prefill (persistent workspace)\n");return true;}(); (void)note;
+            // Persistent per-device hipMalloc workspace instead of per-batch hipMallocAsync/hipFreeAsync:
+            // ROCm 10.1 gfx1201 stream-ordered hipMallocAsync/hipFreeAsync under rapid staged prefill batches
+            // (~500 alloc/free pairs per prompt) intermittently returns corrupted 0xffffffff pages.
+            static std::mutex res_mu;
+            struct ResBuf { uint8_t* ptr = nullptr; size_t cap = 0; hipStream_t last_stream = nullptr; };
+            static ResBuf res_bufs[32];
+            int dev = 0;
+            (void) hipGetDevice(&dev);
+            const size_t need = (size_t) n * H_ROW_BYTES;
+            {
+                std::lock_guard<std::mutex> lk(res_mu);
+                ResBuf& rb = res_bufs[dev & 31];
+                if (rb.ptr != nullptr && rb.last_stream != nullptr && rb.last_stream != s) {
+                    ck(hipStreamSynchronize(rb.last_stream), "prefill residual workspace stream handoff");
+                }
+                if (rb.cap < need) {
+                    if (rb.ptr != nullptr) {
+                        ck(hipStreamSynchronize(s), "prefill residual workspace grow sync");
+                        ck(hipFree(rb.ptr), "prefill residual workspace free");
+                        rb.ptr = nullptr;
+                        rb.cap = 0;
+                    }
+                    ck(hipMalloc((void**) &rb.ptr, need), "prefill residual workspace");
+                    rb.cap = need;
+                }
+                rb.last_stream = s;
+                extra = rb.ptr;
+            }
         }
 #define STRATA_NW_GU(T) do { if(extra && occ_gu) native_w11_kernel<T,true,true,NW_LB,true><<<g_gu,NW_THREADS,0,s>>>(b,g,tb,xa8,src,ha8,nullptr,extra); else if(extra) native_w11_kernel<T,true,false,0,true><<<g_gu,NW_THREADS,0,s>>>(b,g,tb,xa8,src,ha8,nullptr,extra); else if (occ_gu) native_w11_kernel<T, true, true, NW_LB><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); else native_w11_kernel<T, true><<<g_gu, NW_THREADS, 0, s>>>(b, g, tb, xa8, src, ha8, nullptr); } while (0)
         // STRATA_PF_F16=1: gfx11's F16 matrix cores - the K-quants' kernels (moe_f16_kq.cu) and native_f16_kernel for
@@ -3978,7 +4005,6 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
                 if (occ_d) native_w11_kernel<T_IQ4_NL, false, true, NW_LB, true, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, extra, src, nullptr, dm);
                 else native_w11_kernel<T_IQ4_NL, false, false, 0, true, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, extra, src, nullptr, dm);
             }
-            ck(hipFreeAsync(extra, s), "prefill residual workspace release");
         }
         else STRATA_NW_D(T_IQ4_NL);
 #undef STRATA_NW_D
