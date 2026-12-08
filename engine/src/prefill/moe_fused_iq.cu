@@ -1869,7 +1869,7 @@ __device__ __forceinline__ nw_i8 nw_wmma(nw_ab a, nw_ab b, nw_i8 c) {
 // W (X1): ALIAS = the H tile lives on the weight buffers (one extra barrier); LB > 0 = amdgpu_waves_per_eu(LB) (VGPR cap)
 // where nw_capped(WT) says the cap applies.
 // Disable both with -DSTRATA_W_NO_OCC (the launch sites then use <WT, GU, false, 0> and grid factor wgp_blocks).
-template <int WT, bool GU, bool ALIAS = false, int LB = 0, bool RESIDUAL = false>
+template <int WT, bool GU, bool ALIAS = false, int LB = 0, bool RESIDUAL = false, bool FUSED_RES = false>
 __global__ void __launch_bounds__(NW_THREADS) __attribute__((amdgpu_waves_per_eu(LB > 0 && nw_capped(WT) ? LB : 1)))
 native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const uint8_t* __restrict__ act,
                   const int32_t* __restrict__ src, uint8_t* __restrict__ out, float* __restrict__ dm, uint8_t* __restrict__ extra = nullptr) {
@@ -1948,8 +1948,12 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
         __syncthreads();                                          // srow
         const bool on = 32 * wn < nrows;
         const uint8_t* brow[2];
+        const intptr_t res_delta = (!GU && FUSED_RES) ? (intptr_t) (extra - act) : 0;
 #pragma unroll
-        for (int nt = 0; nt < 2; ++nt) brow[nt] = act + (size_t) srow[32 * wn + 16 * nt + l16] * ACT_LD;
+        for (int nt = 0; nt < 2; ++nt) {
+            const size_t roff = (size_t) srow[32 * wn + 16 * nt + l16] * ACT_LD;
+            brow[nt] = act + roff;
+        }
         float acc[2][2][8];
 #pragma unroll
         for (int mt = 0; mt < 2; ++mt)
@@ -1983,11 +1987,32 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 #endif
             nw_frag nbq[2][4];
             float2 nbx[2], nbsum[2];
-            if (on && s + 1 < NS) fetch_b(s + 1, nbq, nbx, nbsum);
+            if constexpr (!(!GU && FUSED_RES)) {
+                if (on && s + 1 < NS) fetch_b(s + 1, nbq, nbx, nbsum);
+            }
             if (on) {
                 const int bf = s & 1;
 #pragma unroll
                 for (int h = 0; h < 2; ++h) {
+                    nw_frag rbq_h[2][2];
+                    float rdx_h[2];
+                    if constexpr (!GU && FUSED_RES && !K16 && !has_min(WT)) {
+#pragma unroll
+                        for (int nt = 0; nt < 2; ++nt) {
+                            const uint8_t* rbase = brow[nt] + res_delta + s * AB;
+#if STRATA_NAT_W12
+                            const uint2* rp = reinterpret_cast<const uint2*>(rbase + 8 * hi);
+                            rbq_h[nt][0] = rp[4 * h];
+                            rbq_h[nt][1] = rp[4 * h + 2];
+#else
+                            const uint4* rp = reinterpret_cast<const uint4*>(rbase);
+                            rbq_h[nt][0] = rp[2 * h];
+                            rbq_h[nt][1] = rp[2 * h + 1];
+#endif
+                            const float2 rx = *reinterpret_cast<const float2*>(rbase + 64);
+                            rdx_h[nt] = h ? rx.y : rx.x;
+                        }
+                    }
 #pragma unroll
                     for (int mt = 0; mt < 2; ++mt) {
                         const int rb = 32 * wm + 16 * mt;
@@ -2024,7 +2049,19 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                                     acc[mt][nt][i] = fmaf(w0[i] * dx, dotf(d[i]), acc[mt][nt][i]);
                                     if constexpr (has_min(WT)) acc[mt][nt][i] = fmaf(w1[i] * dx, h ? bsum[nt].y : bsum[nt].x, acc[mt][nt][i]);
                                 }
+                                if constexpr (!GU && FUSED_RES && !has_min(WT)) {
+                                    const nw_ab RB0 = nw_v(rbq_h[nt][0]), RB1 = nw_v(rbq_h[nt][1]);
+                                    const nw_i8 rd = nw_wmma(A1, RB1, nw_wmma(A0, RB0, m));
+                                    const float rdx = rdx_h[nt];
+#pragma unroll
+                                    for (int i = 0; i < 8; ++i) {
+                                        acc[mt][nt][i] = fmaf(w0[i] * rdx, dotf(rd[i]), acc[mt][nt][i]);
+                                    }
+                                }
                             }
+                        }
+                        if constexpr (!GU && FUSED_RES) {
+                            __builtin_amdgcn_sched_barrier(0);
                         }
                     }
                 }
@@ -2038,12 +2075,16 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
 #endif
                 if (s + 2 < NS) load_unit<WT>(unit(s + 2), sub(s + 2), raw);
                 if (on) {
+                    if constexpr (!GU && FUSED_RES) {
+                        fetch_b(s + 1, bq, bx, bsum);
+                    } else {
 #pragma unroll
-                    for (int nt = 0; nt < 2; ++nt) {
-                        bx[nt] = nbx[nt];
-                        bsum[nt] = nbsum[nt];
+                        for (int nt = 0; nt < 2; ++nt) {
+                            bx[nt] = nbx[nt];
+                            bsum[nt] = nbsum[nt];
 #pragma unroll
-                        for (int j = 0; j < 4; ++j) bq[nt][j] = nbq[nt][j];
+                            for (int j = 0; j < 4; ++j) bq[nt][j] = nbq[nt][j];
+                        }
                     }
                 }
             }
@@ -2115,19 +2156,26 @@ native_w11_kernel(const Batch b, const NativeGeom geo, const Tables tb, const ui
                     if constexpr (RESIDUAL) {
                         uint8_t* residual_block = extra + (o - out);
                         float delta[32], peak = 0.f;
+                        const float hscale = am / 127.f;
+#pragma unroll
                         for (int j = 0; j < 32; ++j) {
                             const int code = (int8_t) (wd[j >> 2] >> (8 * (j & 3)));
-                            delta[j] = hs[r][32 * hh + j] - (am / 127.f) * code;
+                            delta[j] = hs[r][32 * hh + j] - hscale * code;
                             peak = fmaxf(peak, fabsf(delta[j]));
                         }
                         const float delta_boost = iq4nl_quant_boost(peak);
                         const float inv_delta = peak > 0 ? 127.f / (peak * delta_boost) : 0.f;
+                        uint32_t rwd[8] = {};
                         int sum = 0;
+#pragma unroll
                         for (int j = 0; j < 32; ++j) {
                             const int code = __float2int_rn((delta[j] * delta_boost) * inv_delta);
-                            residual_block[32 * hh + j] = (uint8_t) (int8_t) code;
                             sum += code;
+                            rwd[j >> 2] |= (uint32_t) (uint8_t) (int8_t) code << (8 * (j & 3));
                         }
+                        uint4* ro4 = reinterpret_cast<uint4*>(residual_block + 32 * hh);
+                        ro4[0] = make_uint4(rwd[0], rwd[1], rwd[2], rwd[3]);
+                        ro4[1] = make_uint4(rwd[4], rwd[5], rwd[6], rwd[7]);
                         *reinterpret_cast<float*>(residual_block + 64 + 4 * hh) = peak / 127.f;
                         *reinterpret_cast<float*>(residual_block + 72 + 4 * hh) = (float) sum;
                     }
@@ -3915,12 +3963,24 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         else if (g.d_type == T_Q5_0) STRATA_NW_D(T_Q5_0);
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
-        else STRATA_NW_D(T_IQ4_NL);
-        if (extra) {
-            if(occ_d) native_w11_kernel<T_IQ4_NL,false,true,NW_LB,true><<<g_d,NW_THREADS,0,s>>>(b,g,tb,extra,src,nullptr,dm);
-            else native_w11_kernel<T_IQ4_NL,false,false,0,true><<<g_d,NW_THREADS,0,s>>>(b,g,tb,extra,src,nullptr,dm);
-            ck(hipFreeAsync(extra,s),"prefill residual workspace release");
+        else if (extra) {
+            static const bool pf_res_fused = [] {
+                const char* v = std::getenv("STRATA_PF_RESIDUAL_FUSED");
+                return !(v && v[0] == '0' && v[1] == 0);
+            }();
+            if (pf_res_fused) {
+                static const bool note_f = [] { std::fprintf(stderr, "IQ4NL residual active: GPU prefill (fused 1-pass)\n"); return true; }();
+                (void) note_f;
+                if (occ_d) native_w11_kernel<T_IQ4_NL, false, true, NW_LB, false, true><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, extra);
+                else native_w11_kernel<T_IQ4_NL, false, false, 0, false, true><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm, extra);
+            } else {
+                STRATA_NW_D(T_IQ4_NL);
+                if (occ_d) native_w11_kernel<T_IQ4_NL, false, true, NW_LB, true, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, extra, src, nullptr, dm);
+                else native_w11_kernel<T_IQ4_NL, false, false, 0, true, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, extra, src, nullptr, dm);
+            }
+            ck(hipFreeAsync(extra, s), "prefill residual workspace release");
         }
+        else STRATA_NW_D(T_IQ4_NL);
 #undef STRATA_NW_D
 #undef STRATA_F16_LAUNCH
         ck(cudaGetLastError(), "experts_native");
