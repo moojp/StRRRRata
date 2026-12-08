@@ -452,6 +452,7 @@ private:
         std::atomic<int32_t> quant{0};
 #if defined(STRATA_Q81_GU_ALIGN_BUILT)
         std::unique_ptr<Q81DownPrepared> prepared;
+        std::unique_ptr<Q81DownPrepared> prepared_res;
 #endif
     };
     std::unique_ptr<DepExpert[]> dep_;   // kMaxSplitMulti

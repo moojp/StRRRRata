@@ -923,8 +923,11 @@ ExpertPool::ExpertPool(int n_workers, bool pin, bool host_works, PoolAffinity af
     dep_.reset(new DepExpert[(size_t) kMaxSplitMulti]);
 #if defined(STRATA_Q81_GU_ALIGN_BUILT)
     if (native_down_batch_reuse_enabled()) {
-        for (int e = 0; e < kMaxSplitMulti; ++e)
+        const bool res_on = iq4nl_hidden_residual_enabled();
+        for (int e = 0; e < kMaxSplitMulti; ++e) {
             dep_[(size_t) e].prepared = std::make_unique<Q81DownPrepared>();
+            if (res_on) dep_[(size_t) e].prepared_res = std::make_unique<Q81DownPrepared>();
+        }
     }
 #endif
     // STRATA_POOL_DEP: ON unless "0" (0.1.63: bit-exact, window -2.9%; =0 is the way back to the two-phase batch)
@@ -1286,11 +1289,16 @@ bool residual_for(const NativeFmt& f) {
 }
 
 void quantize_pool_hidden(const NativeFmt& f, float* hidden, uint8_t* primary) {
-    native_quant_h(f, hidden, primary);
-    if (!residual_for(f)) return;
-
+    if (!residual_for(f)) {
+        native_quant_h(f, hidden, primary);
+        return;
+    }
     // After gate/up the float scratch can hold the second quantized row.
     static_assert(640 * sizeof(float) >= kNativeHBytes);
+#if defined(STRATA_Q81_GU_ALIGN_BUILT)
+    if (native_quant_h_residual_fast(f, hidden, primary, hidden)) return;
+#endif
+    native_quant_h(f, hidden, primary);
     float delta[640];
     for (int b = 0; b < 20; ++b) {
         const uint8_t* block = primary + 34 * b; // Q8_0: one fp16 scale and 32 signed codes
@@ -1347,10 +1355,20 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
             native_gu_rows(*nfmt, mjobs_[e].blob, mjobs_[e].nact, mjobs_[e].nt, ff, r0, r1);
 #if defined(STRATA_Q81_GU_ALIGN_BUILT)
     } else if (const auto& prepared = dep_[(size_t) e].prepared;
-               prepared && prepared->ready &&
-               native_down_prepared_rows(*nfmt, mjobs_[e].blob, *prepared,
-                                         mjobs_[e].nt, mjobs_[e].out, r0, r1)) {
-        // The host published the snapshot after quantizing all hidden rows.
+               prepared && prepared->ready) {
+        const auto& prepared_res = dep_[(size_t) e].prepared_res;
+        if (residual_for(*nfmt) && prepared_res && prepared_res->ready &&
+            native_down_prepared_residual_rows(*nfmt, mjobs_[e].blob, *prepared, *prepared_res,
+                                               mjobs_[e].nt, mjobs_[e].out, r0, r1)) {
+            return;
+        }
+        if (native_down_prepared_rows(*nfmt, mjobs_[e].blob, *prepared,
+                                      mjobs_[e].nt, mjobs_[e].out, r0, r1)) {
+            if (mode_ == 6)
+                add_residual_rows(*nfmt, mjobs_[e], sb.ff, r0, r1, narithmetic_);
+            return;
+        }
+        goto fallback_down;
 #endif
     } else if (q2_native_kernels(nfmt->d_type)) {
         // Q2_0 down (most IQ layers): the AVX-512 kernel, ggml-cpu has only a scalar one on x86
@@ -1359,6 +1377,9 @@ void ExpertPool::native_rows(int e, int r0, int r1) {
         q2_rows_any(mjobs_[e].blob + nfmt->down_off, nfmt->d_row, (int) (nfmt->n_ff / 64), a2,
                     mjobs_[e].nt, mjobs_[e].out, r0, r1);
     } else {
+#if defined(STRATA_Q81_GU_ALIGN_BUILT)
+    fallback_down:
+#endif
         const void* hq[MAXT];
         for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
         if (narithmetic_ == NativeArithmetic::WindowInvariant)
@@ -1511,10 +1532,16 @@ void ExpertPool::dep_task(int i) {
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = sb.hq[t];
 #if defined(STRATA_Q81_GU_ALIGN_BUILT)
-    if (d.prepared && d.prepared->ready &&
-        native_down_prepared_rows(*nfmt, mjobs_[e].blob, *d.prepared, mjobs_[e].nt, mjobs_[e].out, r0, r1)) {
-        add_residual_rows(*nfmt, mjobs_[e], sb.ff, r0, r1, narithmetic_);
-        return;
+    if (d.prepared && d.prepared->ready) {
+        if (residual_for(*nfmt) && d.prepared_res && d.prepared_res->ready &&
+            native_down_prepared_residual_rows(*nfmt, mjobs_[e].blob, *d.prepared, *d.prepared_res,
+                                               mjobs_[e].nt, mjobs_[e].out, r0, r1)) {
+            return;
+        }
+        if (native_down_prepared_rows(*nfmt, mjobs_[e].blob, *d.prepared, mjobs_[e].nt, mjobs_[e].out, r0, r1)) {
+            add_residual_rows(*nfmt, mjobs_[e], sb.ff, r0, r1, narithmetic_);
+            return;
+        }
     }
 #endif
     if (narithmetic_ == NativeArithmetic::WindowInvariant)
@@ -1531,7 +1558,17 @@ void ExpertPool::prepare_batch_down(int e) {
     const void* hq[MAXT];
     for (int t = 0; t < mjobs_[e].nt; ++t) hq[t] = split_multi_[(size_t) e].hq[t];
     const NativeFmt& fmt = mjobs_[e].fmt ? *mjobs_[e].fmt : *nfmt_;
-    native_prepare_down_batch(fmt, hq, mjobs_[e].nt, narithmetic_, *prepared);
+    const bool ok = native_prepare_down_batch(fmt, hq, mjobs_[e].nt, narithmetic_, *prepared);
+    auto* prepared_res = dep_[(size_t) e].prepared_res.get();
+    if (prepared_res != nullptr) {
+        prepared_res->ready = false;
+        prepared_res->nt = 0;
+        if (ok && residual_for(fmt)) {
+            const void* rhq[MAXT];
+            for (int t = 0; t < mjobs_[e].nt; ++t) rhq[t] = split_multi_[(size_t) e].ff[t];
+            native_prepare_down_batch(fmt, rhq, mjobs_[e].nt, narithmetic_, *prepared_res);
+        }
+    }
 }
 #endif
 
@@ -1651,8 +1688,10 @@ void ExpertPool::run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs
         // Previous run_phase returned only after every consumer completed and
         // parked. Late empty epoch claims cannot touch a snapshot. Invalidate
         // EVERY batch, including unsupported or WindowInvariant fallbacks.
-        for (int e = 0; e < nb; ++e)
+        for (int e = 0; e < nb; ++e) {
             if (auto& prepared = dep_[(size_t) e].prepared) prepared->ready = false;
+            if (auto& prepared_res = dep_[(size_t) e].prepared_res) prepared_res->ready = false;
+        }
 #endif
         if (dep_on_ && !static_slices_ && numa_n_ == 0 && n_ > 1 && !q2_native_kernels(f.gu_type) && !q2_native_kernels(f.d_type)) {
             // BW-G (STRATA_POOL_DEP=1): the whole layer call as one batch, no barrier between the phases (DepExpert, pool.hpp)
