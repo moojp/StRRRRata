@@ -140,6 +140,61 @@ template<int NT> __attribute__((noinline)) void pair_rows(const uint8_t* weight,
     }
     if(r<end)rows<NT>(weight,stride,x,output,r,end);
 }
+template<int NT> __attribute__((noinline)) void rows_add(const uint8_t* weight,size_t stride,const Prepared<NT>& x,float* const* output,int begin,int end){
+    static_assert(NT>=1&&NT<=8);const auto zero=_mm256_setzero_ps();
+    for(int r=begin;r<end;++r){
+        const auto* row=weight+size_t(r)*stride;__m256 ab[NT],c[NT];
+        {const Group g0(row);for(int t=0;t<NT;++t)ab[t]=g0.apply(x,0,t,zero);}
+        {const Group g4(row+16*18);for(int t=0;t<NT;++t)ab[t]=g4.apply(x,16,t,ab[t]);}
+        {const Group g2(row+8*18);for(int t=0;t<NT;++t)ab[t]=_mm256_add_ps(ab[t],g2.apply(x,8,t,zero));}
+        {const Group g1(row+4*18);for(int t=0;t<NT;++t)c[t]=g1.apply(x,4,t,zero);}
+        {const Group g3(row+12*18);for(int t=0;t<NT;++t)output[t][r]+=reduce(_mm256_add_ps(ab[t],_mm256_add_ps(c[t],g3.apply(x,12,t,zero))));}
+    }
+}
+template<int NT> __attribute__((noinline)) void pair_rows_add(const uint8_t* weight,size_t stride,const Prepared<NT>& x,float* const* output,int begin,int end){
+    static_assert(NT==2||NT==3);const auto zero=_mm256_setzero_ps();int r=begin;
+    for(;r+1<end;r+=2){
+        const auto* row=weight+size_t(r)*stride;__m256 ab0[NT],ab1[NT];
+        {const PairGroup g0(row,stride);for(int t=0;t<NT;++t)ab0[t]=g0.apply(x,0,t,zero);}
+        {const PairGroup g16(row+16*18,stride);for(int t=0;t<NT;++t)ab0[t]=g16.apply(x,16,t,ab0[t]);}
+        {const PairGroup g8(row+8*18,stride);for(int t=0;t<NT;++t)ab0[t]=_mm256_add_ps(ab0[t],g8.apply(x,8,t,zero));}
+        {
+            __m256 c0[NT];
+            {const PairGroup g4(row+4*18,stride);for(int t=0;t<NT;++t)c0[t]=g4.apply(x,4,t,zero);}
+            {const PairGroup g12(row+12*18,stride);for(int t=0;t<NT;++t)ab0[t]=_mm256_add_ps(ab0[t],_mm256_add_ps(c0[t],g12.apply(x,12,t,zero)));}
+        }
+        {const PairGroup g2(row+2*18,stride);for(int t=0;t<NT;++t)ab1[t]=g2.apply(x,2,t,zero);}
+        {const PairGroup g18(row+18*18,stride);for(int t=0;t<NT;++t)ab1[t]=g18.apply(x,18,t,ab1[t]);}
+        {const PairGroup g10(row+10*18,stride);for(int t=0;t<NT;++t)ab1[t]=_mm256_add_ps(ab1[t],g10.apply(x,10,t,zero));}
+        __m256 c1[NT];
+        {const PairGroup g6(row+6*18,stride);for(int t=0;t<NT;++t)c1[t]=g6.apply(x,6,t,zero);}
+        {const PairGroup g14(row+14*18,stride);for(int t=0;t<NT;++t){
+            auto sum=_mm256_add_ps(ab0[t],_mm256_add_ps(ab1[t],_mm256_add_ps(c1[t],g14.apply(x,14,t,zero))));
+            sum=_mm256_add_ps(sum,_mm256_permute_ps(sum,0xb1));sum=_mm256_add_ps(sum,_mm256_permute2f128_ps(sum,sum,1));
+            const auto low=_mm256_castps256_ps128(sum);
+            output[t][r]+=_mm_cvtss_f32(low);output[t][r+1]+=_mm_cvtss_f32(_mm_shuffle_ps(low,low,0xaa));
+        }}
+    }
+    if(r<end)rows_add<NT>(weight,stride,x,output,r,end);
+}
+// L1d-tiled primary + residual: 32 rows = 11.5 KiB weight fits cleanly in Zen 2 32 KiB L1d,
+// keeping the original zero-spill 16-YMM register allocation and eliminating temp buffers.
+template<int NT> inline void rows_pair(const uint8_t* weight,size_t stride,const Prepared<NT>& xp,const Prepared<NT>& xr,float* const* output,int begin,int end){
+    constexpr int kTile = 32;
+    for(int r0=begin;r0<end;r0+=kTile){
+        const int r1 = r0+kTile<end ? r0+kTile : end;
+        rows<NT>(weight,stride,xp,output,r0,r1);
+        rows_add<NT>(weight,stride,xr,output,r0,r1);
+    }
+}
+template<int NT> inline void pair_rows_pair(const uint8_t* weight,size_t stride,const Prepared<NT>& xp,const Prepared<NT>& xr,float* const* output,int begin,int end){
+    constexpr int kTile = 32;
+    for(int r0=begin;r0<end;r0+=kTile){
+        const int r1 = r0+kTile<end ? r0+kTile : end;
+        pair_rows<NT>(weight,stride,xp,output,r0,r1);
+        pair_rows_add<NT>(weight,stride,xr,output,r0,r1);
+    }
+}
 template<int NT> inline void run(const uint8_t* weight,size_t stride,const void* const* input,float* const* output,int begin,int end){
     if constexpr(NT==1){D::Prepared x(input[0]);D::rows(weight,stride,x,output[0],begin,end);}
     else {Prepared<NT> x(input);if constexpr(NT==2||NT==3)pair_rows<NT>(weight,stride,x,output,begin,end);else rows<NT>(weight,stride,x,output,begin,end);}

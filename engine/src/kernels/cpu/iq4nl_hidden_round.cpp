@@ -66,6 +66,38 @@ void write_codes(const float* x, uint8_t* out, float scale, float inverse, bool 
                                                        _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
     _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), packed);
 }
+
+void write_codes_and_delta(const float* x, uint8_t* out, float scale, float inverse, bool use_grid,
+                           float fp16_scale, float* delta_out) {
+    __m256i q[4];
+    if (use_grid) {
+        __m256i ties = _mm256_setzero_si256();
+        for (int i = 0; i < 4; ++i) {
+            const __m256i bits = _mm256_castps_si256(_mm256_fmadd_ps(_mm256_loadu_ps(x + 8 * i),
+                                              _mm256_set1_ps(inverse), _mm256_set1_ps(1536.f)));
+            const __m256i fraction = _mm256_and_si256(bits, _mm256_set1_epi32(8191));
+            ties = _mm256_or_si256(ties, _mm256_cmpeq_epi32(fraction, _mm256_set1_epi32(4096)));
+            q[i] = _mm256_srai_epi32(_mm256_add_epi32(bits, _mm256_set1_epi32(4096 - 0x44c00000)), 13);
+        }
+        use_grid = _mm256_testz_si256(ties, ties);
+    }
+    if (!use_grid) {
+        for (int i = 0; i < 4; ++i)
+            q[i] = exact_codes(_mm256_loadu_ps(x + 8 * i), _mm256_set1_ps(scale));
+    }
+    const __m256i lo = _mm256_packs_epi32(q[0], q[1]), hi = _mm256_packs_epi32(q[2], q[3]);
+    const __m256i packed = _mm256_permutevar8x32_epi32(_mm256_packs_epi16(lo, hi),
+                                                       _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7));
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(out), packed);
+    // Compute delta = x - fp16_scale * code using separate mul + sub (-ffp-contract=off).
+    // Codes in q[i] are already in [-127, 127], exact integers matching int8_t cast.
+    const __m256 sv = _mm256_set1_ps(fp16_scale);
+    for (int i = 0; i < 4; ++i) {
+        const __m256 xv = _mm256_loadu_ps(x + 8 * i);
+        const __m256 prod = _mm256_mul_ps(sv, _mm256_cvtepi32_ps(q[i]));
+        _mm256_store_ps(delta_out + 8 * i, _mm256_sub_ps(xv, prod));
+    }
+}
 }  // namespace
 
 bool iq4nl_gpu_hidden_quant(const float* x, void* output) {
@@ -94,5 +126,44 @@ bool iq4nl_gpu_hidden_quant(const float* x, void* output) {
         }
     }
     return true;
+}
+
+bool iq4nl_gpu_hidden_quant_residual(const float* x, void* primary_out, void* residual_out) {
+    if (_MM_GET_ROUNDING_MODE() != _MM_ROUND_NEAREST) return false;
+    alignas(32) float delta[640];
+    auto* dst = static_cast<uint8_t*>(primary_out);
+    const float* src = x;
+    for (int group = 0; group < 5; ++group, src += 4 * block_size, dst += 4 * block_bytes) {
+        const __m128 maxima = block_maxima(src);
+        const __m128 scales = _mm_min_ps(_mm_div_ps(maxima, _mm_set1_ps(127.f)), _mm_set1_ps(max_scale));
+        alignas(16) float am[4], scale[4], inverse[4], f16_scale[4];
+        _mm_store_ps(am, maxima);
+        _mm_store_ps(scale, scales);
+        _mm_store_ps(inverse, _mm_div_ps(_mm_set1_ps(127.f), _mm_max_ps(maxima, _mm_set1_ps(0x1p-100f))));
+        const __m128i h16 = _mm_cvtps_ph(scales, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        uint16_t half[4];
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(half), h16);
+        _mm_store_ps(f16_scale, _mm_cvtph_ps(h16));
+        float* dgrp = delta + group * 4 * block_size;
+        for (int j = 0; j < 4; ++j) {
+            uint8_t* block = dst + block_bytes * j;
+            std::memcpy(block, half + j, sizeof(uint16_t));
+            if (am[j] == 0.f) {
+                std::memset(block + sizeof(uint16_t), 0, block_size);
+                const float* bj = src + block_size * j;
+                float* dj = dgrp + block_size * j;
+                // x - 0.f * 0 preserves signed zero bit-identically with scalar loop.
+                const __m256 z = _mm256_setzero_ps();
+                for (int i = 0; i < 4; ++i)
+                    _mm256_store_ps(dj + 8 * i, _mm256_sub_ps(_mm256_loadu_ps(bj + 8 * i), z));
+                continue;
+            }
+            if (scale[j] == 0.f || !std::isfinite(am[j])) return false;
+            const bool use_grid = am[j] >= 0x1p-100f && am[j] <= max_scale * 127.f;
+            write_codes_and_delta(src + block_size * j, block + sizeof(uint16_t), scale[j], inverse[j],
+                                  use_grid, f16_scale[j], dgrp + block_size * j);
+        }
+    }
+    return iq4nl_gpu_hidden_quant(delta, residual_out);
 }
 }  // namespace strata::kernels::cpu

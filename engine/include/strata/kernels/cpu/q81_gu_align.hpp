@@ -6,6 +6,9 @@ namespace strata::kernels::cpu {
 struct ActQ;
 // 640 hidden values, packed as 20 Q8_0 blocks. False requests a whole-buffer fallback.
 bool iq4nl_gpu_hidden_quant(const float* x, void* dst);
+// Quantize hidden -> primary (Q8_0) and delta = hidden - dequant(primary) -> residual (Q8_0) in AVX2.
+bool iq4nl_gpu_hidden_quant_residual(const float* x, void* primary, void* residual);
+bool native_quant_h_residual_fast(const NativeFmt& f, const float* h, void* primary, void* residual);
 //640-value Q2_0 down image only; caller checks opt-in and AVX2/F16C.
 void q81_q2_down_scales(ActQ& a);
 // These functions are AVX2/FMA/F16C code. Call only after a runtime ISA check.
@@ -38,7 +41,9 @@ bool native_down_gpu_order_enabled();
 bool q81_gpu_down_prepare(const NativeFmt&,const void* const*,int,Q81DownPrepared&);
 bool q81_gpu_down_rows(const NativeFmt&,const uint8_t*,const void* const*,int,float* const*,int,int);
 bool q81_gpu_down_prepared_rows(const NativeFmt&,const uint8_t*,const Q81DownPrepared&,int,float* const*,int,int);
+bool q81_gpu_down_prepared_residual_rows(const NativeFmt&,const uint8_t*,const Q81DownPrepared&,const Q81DownPrepared&,int,float* const*,int,int);
 bool native_down_prepared_rows(const NativeFmt&,const uint8_t*,const Q81DownPrepared&,int,float* const*,int,int);
+bool native_down_prepared_residual_rows(const NativeFmt&,const uint8_t*,const Q81DownPrepared&,const Q81DownPrepared&,int,float* const*,int,int);
 // Opted-in exact GU only; NT2/3 optimized, other widths keep the qualified TU.
 bool q81_gu_consume_rows(const NativeFmt&,const uint8_t*,const void* const*,int,float* const*,int,int);
 }

@@ -610,6 +610,14 @@ void native_pack_hidden(const NativeFmt& f, const float* h, void* dst) {
     traits(f.d_act).from_float(h, dst, f.n_ff);
 }
 
+#if defined(STRATA_Q81_GU_ALIGN_BUILT)
+bool native_quant_h_residual_fast(const NativeFmt& f, const float* h, void* primary, void* residual) {
+    if (f.had_d || f.tail_off || act_dump().on) return false;
+    if (!iq4nl_hidden_round_requested() || f.d_type != 20 || f.d_act != kTQ8_0 || f.n_ff != 640) return false;
+    return iq4nl_gpu_hidden_quant_residual(h, primary, residual);
+}
+#endif
+
 void native_quant_h(const NativeFmt& f, const float* h, void* dst) {
     if (f.had_d) {
         thread_local std::vector<float> tmp;
@@ -1020,6 +1028,13 @@ bool native_down_prepared_rows(const NativeFmt& f, const uint8_t* blob, const Q8
     if (native_down_gpu_order_enabled())
         return q81_gpu_down_prepared_rows(f, blob, prepared, nt, out, r0, r1);
     return q81_down_prepared_rows(f, blob, prepared, nt, out, r0, r1);
+}
+bool native_down_prepared_residual_rows(const NativeFmt& f, const uint8_t* blob,
+                                        const Q81DownPrepared& primary, const Q81DownPrepared& residual,
+                                        int nt, float* const* out, int r0, int r1) {
+    if (native_down_gpu_order_enabled())
+        return q81_gpu_down_prepared_residual_rows(f, blob, primary, residual, nt, out, r0, r1);
+    return false;
 }
 bool native_down_batch_reuse_enabled() {
     return q81_down_batch_requested();

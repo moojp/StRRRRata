@@ -27,6 +27,14 @@ template<int NT>void consume(const NativeFmt& f,const uint8_t* blob,const Q81Dow
     else if constexpr(NT==2||NT==3)M::pair_rows<NT>(blob+f.down_off,f.d_row,x,out,begin,end);
     else M::rows<NT>(blob+f.down_off,f.d_row,x,out,begin,end);
 }
+template<int NT>void consume_pair(const NativeFmt& f,const uint8_t* blob,const Q81DownPrepared& p,const Q81DownPrepared& r,float* const* out,int begin,int end){
+    using T=std::conditional_t<NT==1,D::Prepared,M::Prepared<NT>>;
+    const auto& xp=*std::launder(reinterpret_cast<const T*>(p.storage));
+    const auto& xr=*std::launder(reinterpret_cast<const T*>(r.storage));
+    if constexpr(NT==1)D::rows_pair(blob+f.down_off,f.d_row,xp,xr,out[0],begin,end);
+    else if constexpr(NT==2||NT==3)M::pair_rows_pair<NT>(blob+f.down_off,f.d_row,xp,xr,out,begin,end);
+    else M::rows_pair<NT>(blob+f.down_off,f.d_row,xp,xr,out,begin,end);
+}
 }
 bool q81_gpu_down_prepare(const NativeFmt& f,const void* const* input,int nt,Q81DownPrepared& out){
     out.ready=false;out.nt=0;if(!eligible(f,nt))return false;
@@ -44,6 +52,15 @@ bool q81_gpu_down_prepared_rows(const NativeFmt& f,const uint8_t* blob,const Q81
         case 3:consume<3>(f,blob,p,out,begin,end);break;case 4:consume<4>(f,blob,p,out,begin,end);break;
         case 5:consume<5>(f,blob,p,out,begin,end);break;case 6:consume<6>(f,blob,p,out,begin,end);break;
         case 7:consume<7>(f,blob,p,out,begin,end);break;case 8:consume<8>(f,blob,p,out,begin,end);break;
+    }return true;
+}
+bool q81_gpu_down_prepared_residual_rows(const NativeFmt& f,const uint8_t* blob,const Q81DownPrepared& p,const Q81DownPrepared& r,int nt,float* const* out,int begin,int end){
+    if(!p.ready||!r.ready||!eligible(f,nt)||p.nt!=-nt||r.nt!=-nt)return false;range(begin,end);if(begin==end)return true;
+    switch(nt){
+        case 1:consume_pair<1>(f,blob,p,r,out,begin,end);break;case 2:consume_pair<2>(f,blob,p,r,out,begin,end);break;
+        case 3:consume_pair<3>(f,blob,p,r,out,begin,end);break;case 4:consume_pair<4>(f,blob,p,r,out,begin,end);break;
+        case 5:consume_pair<5>(f,blob,p,r,out,begin,end);break;case 6:consume_pair<6>(f,blob,p,r,out,begin,end);break;
+        case 7:consume_pair<7>(f,blob,p,r,out,begin,end);break;case 8:consume_pair<8>(f,blob,p,r,out,begin,end);break;
     }return true;
 }
 bool q81_gpu_down_rows(const NativeFmt& f,const uint8_t* blob,const void* const* input,int nt,float* const* out,int begin,int end){
