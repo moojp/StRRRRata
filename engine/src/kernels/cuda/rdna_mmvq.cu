@@ -36,6 +36,7 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
                    const void* w2, float* y2, int n_out2);
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_q6k_f32_mmv(const void* w, const float* x_f32, float* y, int n_in, int n_out, int ncols, void* stream);
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
@@ -125,6 +126,61 @@ __global__ void __launch_bounds__(256) rdna_q6k_kernel(const uint8_t* __restrict
             int s = dot4_s8(w0, q[0], 0);
             s = dot4_s8(w1, q[1], s);
             acc[c] = fmaf(ds * __low2float(xb8->ds), (float) s, acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        const float v = wsum32(acc[c]);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
+template <int NC, int UNR = (NC <= 2 ? 5 : NC <= 4 ? 3 : 2)>
+__global__ void __launch_bounds__(256) rdna_q6k_f32_kernel(const uint8_t* __restrict__ w, const float* __restrict__ x,
+                                                           float* __restrict__ y, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31;
+    const int row = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const int nsb = n_in / QK;
+    const int n = lane >> 4, qd = (lane >> 2) & 3, l = (lane & 3) * 8;
+    const int ql_off = n * 64 + (qd & 1) * 32 + l;
+    const int qh_off = 128 + n * 32 + l;
+    const int sc_off = 192 + n * 8 + (l >> 4) + 2 * qd;
+    const int xb = n * 4 + qd;
+    const int hs = 2 * qd, ns = (qd >= 2) ? 4 : 0;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    const uint8_t* wr = w + (size_t) row * nsb * BB_Q6K;
+#pragma unroll UNR
+    for (int sb = 0; sb < nsb; ++sb) {
+        const uint8_t* b = wr + (size_t) sb * BB_Q6K;
+        const uint32_t l0 = ld32u(b + ql_off), l1 = ld32u(b + ql_off + 4);
+        const uint32_t h0 = ld32u(b + qh_off), h1 = ld32u(b + qh_off + 4);
+        const int sc = (int) (int8_t) b[sc_off];
+        const float d = __half2float(*reinterpret_cast<const __half*>(b + 208));
+        const uint32_t lo0 = (l0 >> ns) & 0x0f0f0f0fu, lo1 = (l1 >> ns) & 0x0f0f0f0fu;
+        const uint32_t hi0 = ((h0 >> hs) & 0x03030303u) << 4, hi1 = ((h1 >> hs) & 0x03030303u) << 4;
+        const uint32_t w0 = (((lo0 | hi0) | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        const uint32_t w1 = (((lo1 | hi1) | 0x80808080u) - 0x20202020u) ^ 0x80808080u;
+        const float ds = d * (float) sc;
+        const float fw0 = (float) (int8_t) (w0 & 0xFFu);
+        const float fw1 = (float) (int8_t) ((w0 >> 8) & 0xFFu);
+        const float fw2 = (float) (int8_t) ((w0 >> 16) & 0xFFu);
+        const float fw3 = (float) (int8_t) ((w0 >> 24) & 0xFFu);
+        const float fw4 = (float) (int8_t) (w1 & 0xFFu);
+        const float fw5 = (float) (int8_t) ((w1 >> 8) & 0xFFu);
+        const float fw6 = (float) (int8_t) ((w1 >> 16) & 0xFFu);
+        const float fw7 = (float) (int8_t) ((w1 >> 24) & 0xFFu);
+        const int xoff = sb * 256 + xb * 32 + l;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            const float* xp = x + (size_t) c * n_in + xoff;
+            const float4 v0 = *reinterpret_cast<const float4*>(xp);
+            const float4 v1 = *reinterpret_cast<const float4*>(xp + 4);
+            float s = fmaf(fw0, v0.x, fmaf(fw1, v0.y, fmaf(fw2, v0.z, fw3 * v0.w)));
+            s = fmaf(fw4, v1.x, fmaf(fw5, v1.y, fmaf(fw6, v1.z, fmaf(fw7, v1.w, s))));
+            acc[c] = fmaf(ds, s, acc[c]);
         }
     }
 #pragma unroll
@@ -958,6 +1014,29 @@ bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_
     return true;
 }
 
+bool rdna_q6k_f32_mmv(const void* w, const float* x_f32, float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (n_in % QK != 0 || ncols < 1 || ncols > 16 || n_out <= 0) return false;
+    const auto* wb = static_cast<const uint8_t*>(w);
+    const unsigned blocks = (unsigned) ((n_out + 7) / 8);
+    cudaStream_t s = (cudaStream_t) stream;
+    for (int c0 = 0; c0 < ncols; c0 += 8) {
+        const int nc = (ncols - c0) < 8 ? (ncols - c0) : 8;
+        const float* xc = x_f32 + (size_t) c0 * n_in;
+        float* yc = y + (size_t) c0 * n_out;
+        switch (nc) {
+            case 1: rdna_q6k_f32_kernel<1><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 2: rdna_q6k_f32_kernel<2><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 3: rdna_q6k_f32_kernel<3><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 4: rdna_q6k_f32_kernel<4><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 5: rdna_q6k_f32_kernel<5><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 6: rdna_q6k_f32_kernel<6><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            case 7: rdna_q6k_f32_kernel<7><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+            default: rdna_q6k_f32_kernel<8><<<blocks, 256, 0, s>>>(wb, xc, yc, n_in, n_out); break;
+        }
+    }
+    return true;
+}
+
 #else
 
 bool rdna_q6k_enabled() { return false; }
@@ -967,6 +1046,7 @@ bool rdna_kq_mmvq(int, const void*, const void*, float*, int, int, int, void*) {
 bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, const void*, float*, int) { return false; }
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q80_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_q6k_f32_mmv(const void*, const float*, float*, int, int, int, void*) { return false; }
 
 #endif
 
