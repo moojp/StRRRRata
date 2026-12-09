@@ -923,12 +923,13 @@ bool rdna_q6k_mmvq2(const void* w, const void* xq, float* y, int n_in, int n_out
 }
 
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream) {
-    if (!rdna_q6k_enabled()) return false;
-    static const bool wmma_dec_off = [] {
+    static const int wmma_env = [] {
         const char* v = std::getenv("STRATA_RDNA_Q80_WMMA");
-        return v != nullptr && v[0] == '0';
+        if (v == nullptr || v[0] == '\0') return -1;
+        return v[0] != '0' ? 1 : 0;
     }();
-    if (wmma_dec_off) return false;
+    if (wmma_env == 0) return false;
+    if (wmma_env < 0 && !rdna_q6k_enabled()) return false;
     if (ncols < 8 || ncols > 16 || (n_in % 32) != 0 || n_out < 64) return false;
     if (!arch_is_gfx11_wmma()) {
         return strata::kernels::hip_unsloth::hip_unsloth_wmma_q80_mmvq(w, xq, y, n_in, n_out, ncols, stream);

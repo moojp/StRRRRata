@@ -62,6 +62,10 @@ void fused_gr_read(const FusedGrArgs& a, void* stream);
 /// The inverse for a path with no Q8 kernel: bf16 (round to nearest even) of d * q for `n_blocks` Q8_0 blocks.
 void fused_gr_dequant_q8_0(const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream);
 void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream);
+/// Opt-in STRATA_HC_Q8_SOA=1 (HIP): 4-row-interleaved uint4 SoA layout for HC Q8_0 weights (0 extra VRAM, 0-ULP bit-exact).
+bool fused_gr_q8_u4_soa_enabled();
+void fused_gr_dequant_q8_0_u4_soa(const uint8_t* q8_soa, uint16_t* bf16, int64_t rows, int64_t cols, void* stream);
+void fused_gr_quantize_q8_0_u4_soa(const uint16_t* bf16, uint8_t* out_soa, int64_t rows, int64_t cols, void* stream);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
