@@ -1390,6 +1390,55 @@ template<> struct Split<29> {   // IQ1_M
         return d * ((sumi[0] + sumf[0]) * r.sc0 + (sumi[1] + sumf[1]) * r.sc1);
     }
 };
+template<> struct Split<6> {   // Q5_0: 32 values/block, 2 items/block (iqs = 0 or 2), centered signed int8 (q - 16)
+    struct W { int2 v[2]; float dw; };
+    template<bool STAGE_GRID = false>
+    __device__ static W load(const void* __restrict__ vbq, int kbx, int iqs, const uint32_t* __restrict__ = nullptr) {
+        const block_q5_0* bq5 = (const block_q5_0*) vbq + kbx;
+        const uint32_t qh = (uint32_t) get_int_b2(bq5->qh, 0);
+        W r;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            const uint32_t vl = (uint32_t) get_int_b2(bq5->qs, iqs + l);
+            const uint32_t vh = qh >> (4 * (iqs + l));
+            uint32_t vi0 = (vl >> 0) & 0x0F0F0F0Fu;
+            vi0 |= (vh << 4) & 0x00000010u;
+            vi0 |= (vh << 11) & 0x00001000u;
+            vi0 |= (vh << 18) & 0x00100000u;
+            vi0 |= (vh << 25) & 0x10000000u;
+            uint32_t vi1 = (vl >> 4) & 0x0F0F0F0Fu;
+            vi1 |= (vh >> 12) & 0x00000010u;
+            vi1 |= (vh >> 5) & 0x00001000u;
+            vi1 |= (vh << 2) & 0x00100000u;
+            vi1 |= (vh << 9) & 0x10000000u;
+            r.v[l].x = (int) (((vi0 | 0x80808080u) - 0x10101010u) ^ 0x80808080u);
+            r.v[l].y = (int) (((vi1 | 0x80808080u) - 0x10101010u) ^ 0x80808080u);
+        }
+        r.dw = __half2float(bq5->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const block_q8_1* __restrict__ bq8_1, int iqs) {
+        const int* q8 = (const int*) bq8_1->qs + iqs;
+        int sumi = 0;
+#pragma unroll
+        for (int l = 0; l < 2; ++l) {
+            sumi = ggml_cuda_dp4a(r.v[l].x, q8[l + 0], sumi);
+            sumi = ggml_cuda_dp4a(r.v[l].y, q8[l + 4], sumi);
+        }
+        const float d = r.dw * __low2float(bq8_1->ds);
+        return d * (float) sumi;
+    }
+    __device__ static float apply_u(const W& r, int2 p0, int2 p1, float d8) {
+        int sumi = 0;
+        sumi = ggml_cuda_dp4a(r.v[0].x, p0.x, sumi);
+        sumi = ggml_cuda_dp4a(r.v[0].y, p1.x, sumi);
+        sumi = ggml_cuda_dp4a(r.v[1].x, p0.y, sumi);
+        sumi = ggml_cuda_dp4a(r.v[1].y, p1.y, sumi);
+        const float d = r.dw * d8;
+        return d * (float) sumi;
+    }
+};
+
 template<> inline constexpr bool kSplit<20> = true;
 template<> struct Split<20> {   // IQ4_NL
     struct W { int2 v[2]; float dw; };
@@ -3113,11 +3162,11 @@ __global__ void __launch_bounds__(256, MINB) expdec_gu_kernel(
 
 // R IQ4_NL down rows, lane t of an 8-lane sub-warp: row_dot_40_sub8's tree.  s_p: the block's 8 words together
 // (ed_stage_entry<ED_HB, false>), read as the int2 pairs (iqs, iqs + 1) and (iqs + 4, iqs + 5).
-template<int R, int NC>
+template<int R, int NC, int TD = 20>
 __device__ __forceinline__ void ed_d20_rows(const uint8_t* const* wr, const int2* __restrict__ s_p,
                                             const float* __restrict__ s_ds, int t, float (&s)[R][NC]) {
-    using F = Fmt<20>;
-    using S = Split<20>;
+    using F = Fmt<TD>;
+    using S = Split<TD>;
     auto term = [&](int k, int r, int c, const typename S::W& w) -> float {
         const int kbx = k / F::ipb, par = k & 1;
         const int2 p0 = s_p[(c * ED_HB + kbx) * 4 + par], p1 = s_p[(c * ED_HB + kbx) * 4 + 2 + par];
@@ -3351,13 +3400,14 @@ __global__ void __launch_bounds__(256, 4) sm86_down_iq4nl_clean_kernel(const uns
 // Bit-exact with residual_down_kernel (ed_d20_rows matches row_dot_sub8<20> dp4a order and reduction tree),
 // while loading and decoding each IQ4_NL weight row ONCE for up to RNC entries x 2 (primary + residual).
 // RNC=2 keeps VGPR low for high occupancy on RDNA4; RNC=4 maximizes weight reuse on wider groups.
-template<int RNC>
+template<int RNC, int TD = 20>
 __global__ void __launch_bounds__(256) residual_down_fused_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
     const block_q8_1* __restrict__ primary, const block_q8_1* __restrict__ residual,
     NativeExpertLayout L, float* __restrict__ out) {
     static_assert(RNC == 2 || RNC == 4);
+    static_assert(TD == 20 || TD == 6);
     const int ng = *n_groups;
     if ((int) blockIdx.y >= ng) return;
     STRATA_SHARED_ALIGN16(int4, s_u, (2 * RNC) * 2 * ED_HB);
@@ -3382,7 +3432,7 @@ __global__ void __launch_bounds__(256) residual_down_fused_kernel(
             auto exec = [&](auto nc_tag) {
                 constexpr int NC = decltype(nc_tag)::value;
                 float s[1][2 * NC];
-                ed_d20_rows<1, 2 * NC>(wr1, s_p, s_ds, t, s);
+                ed_d20_rows<1, 2 * NC, TD>(wr1, s_p, s_ds, t, s);
 #pragma unroll
                 for (int c = 0; c < NC; ++c)
                     if (t == c) out[(size_t) ent_dst[e + c] * 2560 + r] = s[0][c] + s[0][NC + c];
@@ -6819,7 +6869,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
     const int n_items = nb * F::ipb;
     const int nrow = (int) L.n_embd;
     const block_q8_1* sh = (const block_q8_1*) sh_raw;
-    constexpr bool kDownSplit = kSplit<TD> || (TD == 7);
+    constexpr bool kDownSplit = kSplit<TD> || (TD == 7) || (TD == 6);
     constexpr bool kCanSub8 = kDownSplit && (TD != 8);
     constexpr bool kCanSub16 = kSplit<TD> && (TD != 40 && TD != 42 && TD != 20);
     const bool use_sub8 = NT == 256 && kCanSub8 && (n_items == 40 || n_items == 20 || n_items == 24 ||
@@ -6845,7 +6895,7 @@ __global__ void __launch_bounds__(NT) native_down_lds_kernel(const unsigned long
                 auto pass8 = [&](auto ntc) {
                     constexpr int NTC = decltype(ntc)::value;
                     float s[NTC];
-                    if constexpr (kSplit<TD> && (TD == 20)) {
+                    if constexpr ((kSplit<TD> && (TD == 20)) || (TD == 6)) {
                         if (n_items == 40) {
                             int off[NTC];
 #pragma unroll
@@ -7826,7 +7876,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         return std::atoi(v);
     }();
     static const bool residual_fused = residual_fused_mode != 0;
-    const bool residual_path = iq4nl_hidden_residual_enabled() && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640 &&
+    const bool residual_path = ((iq4nl_hidden_residual_enabled() && L.d_type == 20) ||
+                                (q50_hidden_residual_enabled() && L.d_type == 6)) &&
+                               L.n_embd == 2560 && L.n_ff == 640 &&
                                !L.tail_off && !L.had_block && !nib_layout(L) && !g_exp_phase;
     auto* residual_extra = reinterpret_cast<block_q8_1*>(h);
     if (!residual_path && v2 && !nib_layout(L) && L.had_block == 0 && L.tail_off == 0 && L.gu_type == 21 && L.d_type == 20 && L.n_embd == 2560 && L.n_ff == 640) {   // S26: see s26_gu_l_kernel
@@ -8128,6 +8180,20 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #endif
     // APR: Hadamard-folded down weights take the rotated h, so h exists as floats first (the separate passes)
     if (residual_path) {
+        if (L.d_type == 6) {
+            static const bool noted_q50 = [] {
+                std::fprintf(stderr, "Q5_0 residual active: GPU grouped (fused, mode=%d)\n", residual_fused_mode);
+                return true;
+            }();
+            (void) noted_q50;
+            residual_hq_kernel<<<(unsigned)((nh+255)/256),256,0,s>>>(gate,up,grp_start,n_groups,hq,residual_extra);
+            if (residual_fused_mode == 2) {
+                residual_down_fused_kernel<4, 6><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
+            } else {
+                residual_down_fused_kernel<2, 6><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
+            }
+            check("Q5_0 residual grouped"); return;
+        }
         static const bool noted = [] {
             std::fprintf(stderr, "IQ4NL residual active: GPU grouped (%s)\n", residual_fused ? "fused" : "legacy");
             return true;
@@ -8135,9 +8201,9 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         (void) noted;
         residual_hq_kernel<<<(unsigned)((nh+255)/256),256,0,s>>>(gate,up,grp_start,n_groups,hq,residual_extra);
         if (residual_fused_mode == 2) {
-            residual_down_fused_kernel<4><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
+            residual_down_fused_kernel<4, 20><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
         } else if (residual_fused) {
-            residual_down_fused_kernel<2><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
+            residual_down_fused_kernel<2, 20><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
         } else {
             residual_down_kernel<<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
         }
@@ -8156,15 +8222,28 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     if (g_exp_phase == 1) return;
     if (residual_path) {
+        if (L.d_type == 6) {
+            static const bool noted_q50_f = [] {
+                std::fprintf(stderr, "Q5_0 residual active: GPU grouped (fused gu+down, mode=%d)\n", residual_fused_mode);
+                return true;
+            }();
+            (void) noted_q50_f;
+            if (residual_fused_mode == 2) {
+                residual_down_fused_kernel<4, 6><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
+            } else {
+                residual_down_fused_kernel<2, 6><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
+            }
+            check("Q5_0 residual grouped fused"); return;
+        }
         static const bool noted_f = [] {
             std::fprintf(stderr, "IQ4NL residual active: GPU grouped (fused gu+down, mode=%d)\n", residual_fused_mode);
             return true;
         }();
         (void) noted_f;
         if (residual_fused_mode == 2) {
-            residual_down_fused_kernel<4><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
+            residual_down_fused_kernel<4, 20><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
         } else {
-            residual_down_fused_kernel<2><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
+            residual_down_fused_kernel<2, 20><<<dim3(80,(unsigned)gy),256,0,s>>>(grp_ptr,grp_start,n_groups,ent_dst,hq,residual_extra,L,out);
         }
         check("IQ4NL residual grouped fused"); return;
     }
@@ -8188,8 +8267,15 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     int dev_d = 0;
     cudaGetDevice(&dev_d);
     // gfx1151: the LDS down kernel is slower than the CUDA layout for IQ4_NL (86 vs 63 us, 24 groups) and faster for Q2_0 (-18%)
+    static const bool q50_lds_on = [] {
+        const char* v = std::getenv("STRATA_Q50_LDS_DOWN");
+        const bool on = v != nullptr && v[0] == '1' && v[1] == '\0';
+        if (on) std::fprintf(stderr, "strata: STRATA_Q50_LDS_DOWN=1 active (Q5_0 LDS sub8 centered down)\n");
+        return on;
+    }();
     const bool lds_down_ok = L.n_ff <= 4096 &&
-                             (L.d_type == 8 || L.d_type == 10 || L.d_type == 11 || L.d_type == 12 || L.d_type == 13 ||
+                             ((q50_lds_on && L.d_type == 6) ||
+                              L.d_type == 8 || L.d_type == 10 || L.d_type == 11 || L.d_type == 12 || L.d_type == 13 ||
 #ifdef STRATA_Q6K_EXPERTS
                               L.d_type == 14 ||
 #endif
@@ -8233,6 +8319,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         } else {
         const int halo_sub512 = strata::core::halo_q4_fast() ? 1 : 0;
         switch (L.d_type) {
+            case 6:  STRATA_DOWN_LDS_PDL(6); break;
             case 8:  if (halo_sub512) STRATA_DOWN_LDS_PDL_H(8); else STRATA_DOWN_LDS_PDL(8); break;
             case 10: STRATA_DOWN_LDS_PDL(10); break;
             case 11: STRATA_DOWN_LDS_PDL(11); break;

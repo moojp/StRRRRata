@@ -1362,7 +1362,9 @@ void ExpertPool::wait_done(int n) {
 
 namespace {
 bool residual_for(const NativeFmt& f) {
-    return iq4nl_hidden_residual_enabled() && f.d_type == 20 && f.d_act == 8 &&
+    const bool type_ok = (iq4nl_hidden_residual_enabled() && f.d_type == 20) ||
+                         (q50_hidden_residual_enabled() && f.d_type == 6);
+    return type_ok && f.d_act == 8 &&
            f.n_ff == 640 && f.n_embd == 2560 && !f.had_d && !f.tail_off;
 }
 

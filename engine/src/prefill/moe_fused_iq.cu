@@ -4692,8 +4692,10 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
         const uint8_t* xa8 = (const uint8_t*) xa;
         uint8_t* ha8 = (uint8_t*) ha;
         uint8_t* extra = nullptr;
-        if (strata::kernels::iq4nl_hidden_residual_enabled() && d.w12 && kMoeEmbd==2560 && kMoeFF==640 && g.d_type==T_IQ4_NL && !g_rot_on && (g.gu_type==T_IQ3_XXS || g.gu_type==T_IQ3_S || g.gu_type==T_IQ2_S || g.gu_type==T_IQ4_XS)) {
-            static const bool note=[] {std::fprintf(stderr,"IQ4NL residual active: GPU prefill (persistent workspace)\n");return true;}(); (void)note;
+        const bool res_down_ok = (strata::kernels::iq4nl_hidden_residual_enabled() && g.d_type == T_IQ4_NL) ||
+                                 (strata::kernels::q50_hidden_residual_enabled() && g.d_type == T_Q5_0);
+        if (res_down_ok && d.w12 && kMoeEmbd==2560 && kMoeFF==640 && !g_rot_on && (g.gu_type==T_IQ3_XXS || g.gu_type==T_IQ3_S || g.gu_type==T_IQ2_S || g.gu_type==T_IQ4_XS)) {
+            static const bool note=[] {std::fprintf(stderr,"IQ4NL/Q5_0 residual active: GPU prefill (persistent workspace)\n");return true;}(); (void)note;
             // Persistent per-device hipMalloc workspace instead of per-batch hipMallocAsync/hipFreeAsync:
             // ROCm 10.1 gfx1201 stream-ordered hipMallocAsync/hipFreeAsync under rapid staged prefill batches
             // (~500 alloc/free pairs per prompt) intermittently returns corrupted 0xffffffff pages.
@@ -4793,7 +4795,17 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
             else native_w11_kernel<T_TQ2_T, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, ha8, src, nullptr, dm);
         }
         else if (g.d_type == T_Q2_0) STRATA_NW_D(T_Q2_0);
-        else if (g.d_type == T_Q5_0) STRATA_NW_D(T_Q5_0);
+        else if (g.d_type == T_Q5_0) {
+            if (extra) {
+                static const bool note_q50_2p = [] { std::fprintf(stderr, "Q5_0 residual active: GPU prefill (2-pass zero-spill)\n"); return true; }();
+                (void) note_q50_2p;
+                STRATA_NW_D(T_Q5_0);
+                if (occ_d) native_w11_kernel<T_Q5_0, false, true, NW_LB, true, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, extra, src, nullptr, dm);
+                else native_w11_kernel<T_Q5_0, false, false, 0, true, false><<<g_d, NW_THREADS, 0, s>>>(b, g, tb, extra, src, nullptr, dm);
+            } else {
+                STRATA_NW_D(T_Q5_0);
+            }
+        }
         else if (g.d_type == T_Q5_1) STRATA_NW_D(T_Q5_1);
         else if (g.d_type == T_Q8_0) STRATA_NW_D(T_Q8_0);
         else if (extra) {
