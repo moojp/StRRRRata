@@ -4040,14 +4040,24 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         }
         if (head_ != nullptr && head_->loaded()) {
+            static const bool head_f32_on = [] {
+                const char* v = std::getenv("STRATA_HEAD_F32_ACT");
+                const bool on = (v != nullptr && v[0] == '1' && v[1] == '\0');
+                if (on) std::fprintf(stderr, "strata: STRATA_HEAD_F32_ACT=1 active (1-pass FP32-act Q6_K LM head)\n");
+                return on;
+            }();
+            const bool use_head_f32 = head_f32_on && head_->type() == 14 && !head_->is_split();
             try {
-                if (!q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N, HT, cs);
+                if (!use_head_f32 && !q8_head) native_quantize_q8_1(head_mixed_ + (size_t) h0 * N, xq_ + xq_off, (int) N, HT, cs);
                 if (!single_pass_head) {
                     float* const hl = head_logits_ + (size_t) h0 * (size_t) n_vocab_;
                     uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr
                                                  ? m_nf_ + (size_t) h0 * strata::kernels::kNonfiniteBlocks
                                                  : nullptr;
-                    if (head_->is_split() && T <= head_->max_split_t()) {
+                    if (use_head_f32 && strata::kernels::rdna_q6k_f32_mmv(
+                            head_->weights(), head_mixed_ + (size_t) h0 * N, hl, (int) N, (int) n_vocab_, HT, cs)) {
+                        // computed directly from unquantized FP32 activations
+                    } else if (head_->is_split() && T <= head_->max_split_t()) {
                         head_->run_verify_split(xq_, xil_, head_logits_, h0, HT, g_mmvq_il(), arg_scratch_, m_out_ + h0,
                                                 nf_dst, cs);
                     } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, HT, m_out_ + h0, cs,
@@ -4068,9 +4078,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         }
       }   // the head's column chunks
         if (single_pass_head) {
+            static const bool head_f32_on_sp = [] {
+                const char* v = std::getenv("STRATA_HEAD_F32_ACT");
+                return v != nullptr && v[0] == '1' && v[1] == '\0';
+            }();
+            const bool use_head_f32_sp = head_f32_on_sp && head_ != nullptr && head_->type() == 14 && !head_->is_split();
             try {
                 uint32_t* const nf_dst = nan_guard_on() && m_nf_ != nullptr ? m_nf_ : nullptr;
-                if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
+                if (use_head_f32_sp && strata::kernels::rdna_q6k_f32_mmv(
+                        head_->weights(), head_mixed_, head_logits_, (int) N, (int) n_vocab_, T, cs)) {
+                    // computed directly from unquantized FP32 activations
+                } else if (use_bitplane && strata::kernels::vhead_bitplane_argmax(head_->bitplane(), xq_, T, m_out_, cs,
                                                                            nf_dst, strata::kernels::kNonfiniteBlocks)) {
                     head_bitplane_used_ = true;
                 } else {

@@ -54,6 +54,90 @@ namespace {
 constexpr int THREADS = 128;
 bool native_bf16 = false;
 
+bool shexp_down_f32_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_SHEXP_DOWN_F32");
+        const bool enabled = (v != nullptr && v[0] == '1' && v[1] == '\0');
+        if (enabled) {
+            std::fprintf(stderr, "strata: STRATA_SHEXP_DOWN_F32=1 active (1-pass FP32-act IQ4_NL/Q8_0 shared_expert down)\n");
+        }
+        return enabled;
+    }();
+    return on;
+}
+
+__device__ __constant__ int8_t kShexpIq4Nl[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+template <int TYPE, int NC>
+__global__ void __launch_bounds__(256) shexp_down_f32_kernel(
+    const uint8_t* __restrict__ w, const float* __restrict__ x, float* __restrict__ y,
+    int n_in, int n_out) {
+    static_assert(TYPE == 20 || TYPE == 8);
+    constexpr int BLOCK_BYTES = (TYPE == 20) ? 18 : 34;
+    const int lane = threadIdx.x & 31;
+    const int row = (int) blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (row >= n_out) return;
+    const int nb = n_in >> 5;
+    const uint8_t* wr = w + (size_t) row * (size_t) nb * BLOCK_BYTES;
+    float acc[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) acc[c] = 0.0f;
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t* blk = wr + (size_t) b * BLOCK_BYTES;
+        uint16_t d_bits;
+        memcpy(&d_bits, blk, sizeof(d_bits));
+        const float d = __half2float(*reinterpret_cast<const __half*>(&d_bits));
+        float wv;
+        if constexpr (TYPE == 20) {
+            const uint8_t qb = blk[2 + (lane & 15)];
+            const int nib = (lane < 16) ? (qb & 0xF) : (qb >> 4);
+            wv = d * (float) kShexpIq4Nl[nib];
+        } else {
+            wv = d * (float) static_cast<int8_t>(blk[2 + lane]);
+        }
+        const int elem = (b << 5) + lane;
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {
+            acc[c] = fmaf(wv, x[(size_t) c * n_in + elem], acc[c]);
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) {
+        float v = acc[c];
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_xor_sync(0xFFFFFFFFu, v, off);
+        if (lane == 0) y[(size_t) c * n_out + row] = v;
+    }
+}
+
+void launch_shexp_down_f32(int down_type, const void* w, const float* x, float* y,
+                           int n_in, int n_out, int ncols, cudaStream_t cs) {
+    const auto* wb = static_cast<const uint8_t*>(w);
+    const unsigned grid = (unsigned) ((n_out + 7) / 8);
+    for (int c0 = 0; c0 < ncols; c0 += 4) {
+        const int nc = (ncols - c0) < 4 ? (ncols - c0) : 4;
+        const float* xc = x + (size_t) c0 * n_in;
+        float* yc = y + (size_t) c0 * n_out;
+        if (down_type == 20) {
+            switch (nc) {
+                case 1: shexp_down_f32_kernel<20, 1><<<grid, 256, 0, cs>>>(wb, xc, yc, n_in, n_out); break;
+                case 2: shexp_down_f32_kernel<20, 2><<<grid, 256, 0, cs>>>(wb, xc, yc, n_in, n_out); break;
+                case 3: shexp_down_f32_kernel<20, 3><<<grid, 256, 0, cs>>>(wb, xc, yc, n_in, n_out); break;
+                default: shexp_down_f32_kernel<20, 4><<<grid, 256, 0, cs>>>(wb, xc, yc, n_in, n_out); break;
+            }
+        } else {
+            switch (nc) {
+                case 1: shexp_down_f32_kernel<8, 1><<<grid, 256, 0, cs>>>(wb, xc, yc, n_in, n_out); break;
+                case 2: shexp_down_f32_kernel<8, 2><<<grid, 256, 0, cs>>>(wb, xc, yc, n_in, n_out); break;
+                case 3: shexp_down_f32_kernel<8, 3><<<grid, 256, 0, cs>>>(wb, xc, yc, n_in, n_out); break;
+                default: shexp_down_f32_kernel<8, 4><<<grid, 256, 0, cs>>>(wb, xc, yc, n_in, n_out); break;
+            }
+        }
+    }
+}
+
 // `f32_to_f16` used to live here as a private copy.  Round 198 found it - and the identical one in
 // `quantize_act.cu` - returning a NaN for every FINITE value that overflows fp16 (1e30, 65536, 1e45) instead
 // of saturating to inf, because `exp >= 31` conflates an f32 inf/NaN with an out-of-range finite exponent.
@@ -756,6 +840,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         has_sh_lora && loop_adapter().has_lora(loop_pass, loop_layer, LoopTarget::kShDown);
 #endif
     const int n = (int) (n_ff * n_tok);
+    const bool use_f32_down = shexp_down_f32_enabled() && (nw.down_type == 20 || nw.down_type == 8) && (n_ff % 32 == 0);
+    if (use_f32_down) {
+        native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
+        launch_shexp_down_f32(nw.down_type, nw.down_data, gate, out, (int) n_ff, (int) n_embd, n_tok, cs);
+    } else {
 #ifdef STRATA_WITH_LOOP
     if (fused_swiglu_q81_enabled() && !has_down_lora) {
 #else
@@ -771,6 +860,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_mmvq_il(nw.down_type, nw.down_data, nw.q8_1, nw.q8_1_il, out, (int) n_ff, (int) n_embd, n_tok, stream);
     } else {
         native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    }
     }
 #ifdef STRATA_WITH_LOOP
     if (has_down_lora) {

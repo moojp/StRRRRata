@@ -184,4 +184,8 @@ void native_mmvq_il_tune(int rows);
 // STRATA_MMVQ_IL_PF; -1: the environment).
 void native_mmvq_il_pf(int pf);
 
+/// Opt-in 1-pass exact FP32-activation Q6_K GEMV (STRATA_HEAD_F32_ACT=1, HIP):
+/// eliminates Q8_1 activation quantization error on output.weight (LM head) with 1x weight read.
+bool rdna_q6k_f32_mmv(const void* w, const float* x_f32, float* y, int n_in, int n_out, int ncols, void* stream);
+
 } // namespace strata::kernels
