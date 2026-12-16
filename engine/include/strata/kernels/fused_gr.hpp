@@ -66,6 +66,11 @@ void fused_gr_quantize_q8_0(const uint16_t* bf16, uint8_t* out, int64_t n_blocks
 bool fused_gr_q8_u4_soa_enabled();
 void fused_gr_dequant_q8_0_u4_soa(const uint8_t* q8_soa, uint16_t* bf16, int64_t rows, int64_t cols, void* stream);
 void fused_gr_quantize_q8_0_u4_soa(const uint16_t* bf16, uint8_t* out_soa, int64_t rows, int64_t cols, void* stream);
+/// Opt-in STRATA_HC_SOA128=1 (CUDA sm_80+ q4_lite): in-place warp-coalesced 16B SoA repack of Q8_0
+/// hyper-connection projections (+0.0 MiB VRAM). Returns true if repacked and registered.
+bool fused_gr_hc_soa128_enabled();
+bool fused_gr_hc_soa128_repack_inplace(uint8_t* q8_dev, int64_t ne0, int64_t ne1, bool is_up, void* stream);
+void fused_gr_hc_soa128_unregister(const void* q8_dev);
 
 /// Plan v0.3 P6: the same read for up to 8 tokens that share the weights (a verify window): the weights are read
 /// once for all of them.  `a[t]` is token t's arguments (its own R, pending write, lo, rs, inject, mixed; the four
