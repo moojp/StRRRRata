@@ -354,6 +354,7 @@ void NativeDense::release() {
                 if (b != nullptr && std::find(weights_.begin(), weights_.end(), b) != weights_.end()) b = nullptr;
     for (const void* p : packed_keys_) strata::kernels::native_q8_0_packed_unregister(p);
     for (const void* p : hc_soa_keys_) strata::kernels::fused_gr_hc_soa128_unregister(p);
+    strata::kernels::rdna_bc4_unpack_all();
     if (scratch_) cudaFree(scratch_);
     for (void* p : weights_) cudaFree(p);
     scratch_ = nullptr;
@@ -636,6 +637,14 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 if (strata::core::manifest::enabled()) {   // STRATA_MANIFEST: the dense formats as held, and the packed copies
                     strata::core::manifest::instance().tensors("dense", strata::gguf_type_name((uint32_t) tensor.type), 1, bytes);
                     if (packed_ptr) strata::core::manifest::instance().tensors("dense_packed_copy", "Q8_0", 1, bytes);
+                }
+                if (strata::kernels::rdna_bc4_pack_enabled() &&
+                    (tensor.type == 2 || tensor.type == 12 || tensor.type == 20 || tensor.type == 23) &&
+                    (ref.ne0 % 128) == 0 && (ref.ne1 % 64) == 0 &&
+                    ref.ne1 >= strata::kernels::rdna_bc4_min_n()) {
+                    (void) strata::kernels::rdna_bc4_pack_from_gguf((int) tensor.type, data_ptr,
+                                                                    gguf.tensor_data(tensor), (int) ref.ne0,
+                                                                    (int) ref.ne1, tensor.name.c_str());
                 }
                 pending.push_back(Pending{&ref, (int) tensor.type, bytes, data_ptr, std::move(data), packed_ptr, std::move(packed), do_inplace});
             }

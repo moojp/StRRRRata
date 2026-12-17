@@ -188,4 +188,20 @@ void native_mmvq_il_pf(int pf);
 /// eliminates Q8_1 activation quantization error on output.weight (LM head) with 1x weight read.
 bool rdna_q6k_f32_mmv(const void* w, const float* x_f32, float* y, int n_in, int n_out, int ncols, void* stream);
 
+/// Experimental RDNA 4 (gfx1200/gfx1201) TMU hardware-decompressed BC4_SNORM (4.00 bpw) GEMV/WMMA:
+/// Uses plain SW_LINEAR VRAM buffers (256B-aligned, n_in % 128 == 0, n_out % 64 == 0) + 32B GFX12 Image SRD.
+bool rdna_bc4_supported();
+bool rdna_bc4_pack_enabled();
+int  rdna_bc4_min_n();
+bool rdna_bc4_pack_from_gguf(int ggml_type, const void* dev_weights, const void* host_gguf_data,
+                             int n_in, int n_out, const char* name);
+void rdna_bc4_unpack(const void* dev_weights);
+void rdna_bc4_unpack_all();
+bool rdna_bc4_q81_mmvq(const void* dev_weights, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int ncols, void* stream);
+bool rdna_bc4_f32_mmv(const void* bc4_w, const float* row_scales, const float* x_f32, float* y,
+                      int n_in, int n_out, int ncols, void* stream);
+bool rdna_bc4_f16_mmv(const void* bc4_w, const float* row_scales, const void* x_f16, float* y,
+                      int n_in, int n_out, int ncols, void* stream);
+
 } // namespace strata::kernels

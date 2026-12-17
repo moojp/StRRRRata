@@ -13,6 +13,12 @@
 #define GGML_COMMON_DECL_CUDA
 #define GGML_COMMON_IMPL_CUDA
 #include "strata/quant/strata-quant-common.h"
+#include "strata/quant/dequant.hpp"
+#include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -38,6 +44,19 @@ bool rdna_kq_mmvq2(int type, const void* w, const void* xq, float* y, int n_in, 
 bool rdna_q80_wmma_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q80_dpp_mmvq(const void* w, const void* xq, float* y, int n_in, int n_out, int ncols, void* stream);
 bool rdna_q6k_f32_mmv(const void* w, const float* x_f32, float* y, int n_in, int n_out, int ncols, void* stream);
+bool rdna_bc4_supported();
+bool rdna_bc4_pack_enabled();
+int  rdna_bc4_min_n();
+bool rdna_bc4_pack_from_gguf(int ggml_type, const void* dev_weights, const void* host_gguf_data,
+                             int n_in, int n_out, const char* name);
+void rdna_bc4_unpack(const void* dev_weights);
+void rdna_bc4_unpack_all();
+bool rdna_bc4_q81_mmvq(const void* dev_weights, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int ncols, void* stream);
+bool rdna_bc4_f32_mmv(const void* bc4_w, const float* row_scales, const float* x_f32, float* y,
+                      int n_in, int n_out, int ncols, void* stream);
+bool rdna_bc4_f16_mmv(const void* bc4_w, const float* row_scales, const void* x_f16, float* y,
+                      int n_in, int n_out, int ncols, void* stream);
 
 #if defined(__HIP_PLATFORM_AMD__) && !defined(STRATA_HIP_GFX906)
 namespace {
@@ -1039,6 +1058,674 @@ bool rdna_q6k_f32_mmv(const void* w, const float* x_f32, float* y, int n_in, int
     return true;
 }
 
+// -----------------------------------------------------------------------------
+// Experimental RDNA 4 (gfx1200/gfx1201) TMU Hardware BC4_SNORM (4.00 bpw) Kernels
+// -----------------------------------------------------------------------------
+namespace {
+
+typedef uint32_t bc4_u32x8 __attribute__((ext_vector_type(8)));
+typedef uint32_t bc4_u32x4 __attribute__((ext_vector_type(4)));
+typedef float    bc4_f32x4 __attribute__((ext_vector_type(4)));
+typedef float    bc4_fv8   __attribute__((ext_vector_type(8)));
+typedef _Float16 bc4_hv8   __attribute__((ext_vector_type(8)));
+
+struct Bc4Srd8  { uint32_t w[8]; };
+struct Bc4Samp4 { uint32_t s[4]; };
+
+static __host__ __device__ inline Bc4Srd8 make_bc4_srd(const void* ptr, uint32_t K, uint32_t N) {
+    const uint64_t addr = reinterpret_cast<uint64_t>(ptr);
+    const uint32_t w0 = static_cast<uint32_t>((addr >> 8) & 0xFFFFFFFFu);
+    const uint32_t addr_hi = static_cast<uint32_t>((addr >> 40) & 0xFFu);
+    const uint32_t wm1 = K - 1u;
+    const uint32_t hm1 = N - 1u;
+    const uint32_t pm1 = K - 1u;
+    const uint32_t w1 = addr_hi | (116u << 17) | ((wm1 & 0x3u) << 30); // GFX11_FORMAT_BC4_SNORM = 116
+    const uint32_t w2 = ((wm1 >> 2) & 0x3FFFu) | ((hm1 & 0xFFFFu) << 14);
+    const uint32_t w3 = (4u << 0) | (1u << 9) | (9u << 28); // DST_SEL=R001, SW_LINEAR=0, TYPE=2D(9)
+    const uint32_t w4 = (pm1 & 0x3FFFu) | (((pm1 >> 14) & 0x3u) << 14);
+    return Bc4Srd8{{w0, w1, w2, w3, w4, 0u, 0u, 0u}};
+}
+
+static __host__ __device__ inline Bc4Samp4 make_bc4_samp() {
+    return Bc4Samp4{{(2u << 0) | (2u << 3) | (2u << 6) | (1u << 15), 0u, 0u, 0u}};
+}
+
+template <bool IS_F16, bool SPLIT_K>
+__global__ void __launch_bounds__(128) rdna_bc4_gemv_m1_kernel(
+    Bc4Srd8 srd_pod, Bc4Samp4 samp_pod, const float* __restrict__ row_scales,
+    const void* __restrict__ x_in, float* __restrict__ y_out, int n_in, int n_out) {
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t wave_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31;
+    const uint32_t y0      = (blockIdx.x * 4u + wave_id) * 4u;
+    if ((int)y0 >= n_out) return;
+
+    alignas(32) bc4_u32x8 srd = {srd_pod.w[0], srd_pod.w[1], srd_pod.w[2], srd_pod.w[3],
+                                 srd_pod.w[4], srd_pod.w[5], srd_pod.w[6], srd_pod.w[7]};
+    const bc4_u32x4 samp = {samp_pod.s[0], samp_pod.s[1], samp_pod.s[2], samp_pod.s[3]};
+    const __amdgpu_texture_t tex = *reinterpret_cast<const __amdgpu_texture_t*>(&srd);
+
+    const uint32_t k_vec4 = static_cast<uint32_t>(n_in) >> 2;
+    uint32_t c_beg = 0, c_end = k_vec4;
+    if constexpr (SPLIT_K) {
+        const uint32_t chunk = (k_vec4 + gridDim.z - 1u) / gridDim.z;
+        c_beg = blockIdx.z * chunk;
+        c_end = min(k_vec4, c_beg + chunk);
+    }
+    const float v_top = static_cast<float>(y0) + 1.0f;
+    const float v_bot = static_cast<float>(y0) + 3.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (uint32_t c = c_beg + lane; c < c_end; c += 32) {
+        const float u_l = static_cast<float>(c << 2) + 1.0f;
+        const float u_r = static_cast<float>(c << 2) + 3.0f;
+        const bc4_f32x4 tl = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_l, v_top, tex, samp, true, 0, 0);
+        const bc4_f32x4 tr = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_r, v_top, tex, samp, true, 0, 0);
+        const bc4_f32x4 bl = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_l, v_bot, tex, samp, true, 0, 0);
+        const bc4_f32x4 br = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_r, v_bot, tex, samp, true, 0, 0);
+
+        float4 xv;
+        if constexpr (IS_F16) {
+            const half2* p2 = reinterpret_cast<const half2*>(static_cast<const half*>(x_in) + (c << 2));
+            const float2 lo = __half22float2(p2[0]);
+            const float2 hi = __half22float2(p2[1]);
+            xv = make_float4(lo.x, lo.y, hi.x, hi.y);
+        } else {
+            xv = reinterpret_cast<const float4*>(x_in)[c];
+        }
+        a0 += tl[3] * xv.x + tl[2] * xv.y + tr[3] * xv.z + tr[2] * xv.w;
+        a1 += tl[0] * xv.x + tl[1] * xv.y + tr[0] * xv.z + tr[1] * xv.w;
+        a2 += bl[3] * xv.x + bl[2] * xv.y + br[3] * xv.z + br[2] * xv.w;
+        a3 += bl[0] * xv.x + bl[1] * xv.y + br[0] * xv.z + br[1] * xv.w;
+    }
+    a0 = wsum32(a0); a1 = wsum32(a1); a2 = wsum32(a2); a3 = wsum32(a3);
+    if (lane == 0) {
+        const float4 sc = *reinterpret_cast<const float4*>(row_scales + y0);
+        if constexpr (SPLIT_K) {
+            atomicAdd(&y_out[y0 + 0], a0 * sc.x);
+            atomicAdd(&y_out[y0 + 1], a1 * sc.y);
+            atomicAdd(&y_out[y0 + 2], a2 * sc.z);
+            atomicAdd(&y_out[y0 + 3], a3 * sc.w);
+        } else {
+            y_out[y0 + 0] = a0 * sc.x;
+            y_out[y0 + 1] = a1 * sc.y;
+            y_out[y0 + 2] = a2 * sc.z;
+            y_out[y0 + 3] = a3 * sc.w;
+        }
+    }
+#else
+    (void)srd_pod; (void)samp_pod; (void)row_scales; (void)x_in; (void)y_out; (void)n_in; (void)n_out;
+#endif
+}
+
+template <bool IS_F16, bool SPLIT_K>
+__global__ void __launch_bounds__(128) rdna_bc4_wmma_kernel(
+    Bc4Srd8 srd_pod, Bc4Samp4 samp_pod, const float* __restrict__ row_scales,
+    const void* __restrict__ x_in, float* __restrict__ y_out, int n_in, int n_out, int ncols) {
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t wave_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31;
+    const uint32_t hi      = lane >> 4;
+    const uint32_t l16     = lane & 15;
+    const uint32_t n0      = (blockIdx.x * 4u + wave_id) * 16u;
+    const uint32_t m0      = blockIdx.y * 16u;
+    if ((int)n0 >= n_out || (int)m0 >= ncols) return;
+
+    alignas(32) bc4_u32x8 srd = {srd_pod.w[0], srd_pod.w[1], srd_pod.w[2], srd_pod.w[3],
+                                 srd_pod.w[4], srd_pod.w[5], srd_pod.w[6], srd_pod.w[7]};
+    const bc4_u32x4 samp = {samp_pod.s[0], samp_pod.s[1], samp_pod.s[2], samp_pod.s[3]};
+    const __amdgpu_texture_t tex = *reinterpret_cast<const __amdgpu_texture_t*>(&srd);
+
+    __shared__ _Float16 sW[4][16][16];
+    const uint32_t rpair = lane >> 2;
+    const uint32_t cblk  = (lane & 3) << 2;
+    const float v_coord  = static_cast<float>(n0 + rpair * 2u) + 1.0f;
+
+    uint32_t k_beg = 0, k_end = static_cast<uint32_t>(n_in);
+    if constexpr (SPLIT_K) {
+        const uint32_t k_steps = static_cast<uint32_t>(n_in) >> 4;
+        const uint32_t chunk = (k_steps + gridDim.z - 1u) / gridDim.z;
+        k_beg = (blockIdx.z * chunk) << 4;
+        k_end = min(static_cast<uint32_t>(n_in), (blockIdx.z * chunk + chunk) << 4);
+    }
+
+    bc4_fv8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (uint32_t k0 = k_beg; k0 < k_end; k0 += 16) {
+        const float u_l = static_cast<float>(k0 + cblk) + 1.0f;
+        const float u_r = static_cast<float>(k0 + cblk) + 3.0f;
+        const bc4_f32x4 gl = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_l, v_coord, tex, samp, true, 0, 0);
+        const bc4_f32x4 gr = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_r, v_coord, tex, samp, true, 0, 0);
+
+        const uint32_t rA = rpair * 2u;
+        const uint32_t rB = rA + 1u;
+        sW[wave_id][rA][cblk + 0] = (_Float16)gl[3];
+        sW[wave_id][rA][cblk + 1] = (_Float16)gl[2];
+        sW[wave_id][rA][cblk + 2] = (_Float16)gr[3];
+        sW[wave_id][rA][cblk + 3] = (_Float16)gr[2];
+        sW[wave_id][rB][cblk + 0] = (_Float16)gl[0];
+        sW[wave_id][rB][cblk + 1] = (_Float16)gl[1];
+        sW[wave_id][rB][cblk + 2] = (_Float16)gr[0];
+        sW[wave_id][rB][cblk + 3] = (_Float16)gr[1];
+        __builtin_amdgcn_wave_barrier();
+
+        const uint4 b_raw = *reinterpret_cast<const uint4*>(&sW[wave_id][l16][hi * 8]);
+        const bc4_hv8 b_frag = __builtin_bit_cast(bc4_hv8, b_raw);
+
+        bc4_hv8 a_frag = {0, 0, 0, 0, 0, 0, 0, 0};
+        if ((int)(m0 + l16) < ncols) {
+            if constexpr (IS_F16) {
+                const uint4 a_raw = *reinterpret_cast<const uint4*>(
+                    static_cast<const half*>(x_in) + (size_t)(m0 + l16) * n_in + k0 + hi * 8);
+                a_frag = __builtin_bit_cast(bc4_hv8, a_raw);
+            } else {
+                const float* xp = static_cast<const float*>(x_in) + (size_t)(m0 + l16) * n_in + k0 + hi * 8;
+                #pragma unroll
+                for (int i = 0; i < 8; ++i) a_frag[i] = (_Float16)xp[i];
+            }
+        }
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
+    }
+    const float sc = row_scales[n0 + l16];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const uint32_t m_idx = m0 + hi * 8u + (uint32_t)r;
+        if ((int)m_idx < ncols) {
+            if constexpr (SPLIT_K) {
+                atomicAdd(&y_out[(size_t)m_idx * n_out + (n0 + l16)], acc[r] * sc);
+            } else {
+                y_out[(size_t)m_idx * n_out + (n0 + l16)] = acc[r] * sc;
+            }
+        }
+    }
+#else
+    (void)srd_pod; (void)samp_pod; (void)row_scales; (void)x_in; (void)y_out; (void)n_in; (void)n_out; (void)ncols;
+#endif
+}
+
+template <bool IS_F16>
+bool rdna_bc4_dispatch(const void* bc4_w, const float* row_scales, const void* x_in, float* y,
+                       int n_in, int n_out, int ncols, void* stream) {
+    if (!rdna_bc4_supported() || !bc4_w || !row_scales || !x_in || !y) return false;
+    if (n_in <= 0 || (n_in % 128) != 0 || n_out <= 0 || (n_out % 64) != 0 || ncols < 1) return false;
+    if ((reinterpret_cast<uintptr_t>(bc4_w) & 255u) != 0) return false;
+    const Bc4Srd8 srd = make_bc4_srd(bc4_w, static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_out));
+    const Bc4Samp4 samp = make_bc4_samp();
+    cudaStream_t s = (cudaStream_t) stream;
+    if (ncols == 1) {
+        const unsigned gx = (unsigned)(n_out / 16);
+        unsigned sk = 1;
+        if (gx < 256 && n_in >= 4096) sk = (n_in >= 8192) ? 4u : 2u;
+        if (sk > 1) {
+            (void)cudaMemsetAsync(y, 0, (size_t)n_out * sizeof(float), s);
+            rdna_bc4_gemv_m1_kernel<IS_F16, true><<<dim3(gx, 1, sk), 128, 0, s>>>(
+                srd, samp, row_scales, x_in, y, n_in, n_out);
+        } else {
+            rdna_bc4_gemv_m1_kernel<IS_F16, false><<<gx, 128, 0, s>>>(
+                srd, samp, row_scales, x_in, y, n_in, n_out);
+        }
+    } else {
+        const unsigned gx = (unsigned)(n_out / 64);
+        const unsigned gy = (unsigned)((ncols + 15) / 16);
+        // Target >= 192 workgroups (~6 WG/CU on 32-CU R9700) to saturate TMU + WMMA!
+        unsigned sk = 1;
+        if (gx * gy < 192 && n_in >= 1024) {
+            sk = (192u + gx * gy - 1u) / (gx * gy);
+            if (sk > 8u) sk = 8u;
+            while (sk > 1u && ((unsigned)(n_in >> 4) / sk) < 16u) sk >>= 1;
+        }
+        if (sk > 1) {
+            (void)cudaMemsetAsync(y, 0, (size_t)ncols * n_out * sizeof(float), s);
+            rdna_bc4_wmma_kernel<IS_F16, true><<<dim3(gx, gy, sk), 128, 0, s>>>(
+                srd, samp, row_scales, x_in, y, n_in, n_out, ncols);
+        } else {
+            rdna_bc4_wmma_kernel<IS_F16, false><<<dim3(gx, gy), 128, 0, s>>>(
+                srd, samp, row_scales, x_in, y, n_in, n_out, ncols);
+        }
+    }
+    return true;
+}
+
+}  // namespace
+
+bool rdna_bc4_supported() {
+    static const bool ok = []() {
+        int dev = 0;
+        hipDeviceProp_t p{};
+        if (hipGetDevice(&dev) != hipSuccess || hipGetDeviceProperties(&p, dev) != hipSuccess) return false;
+        return p.gcnArchName[0] == 'g' && p.gcnArchName[1] == 'f' && p.gcnArchName[2] == 'x' &&
+               p.gcnArchName[3] == '1' && p.gcnArchName[4] == '2' && p.gcnArchName[5] == '0';
+    }();
+    return ok;
+}
+
+bool rdna_bc4_f32_mmv(const void* bc4_w, const float* row_scales, const float* x_f32, float* y,
+                      int n_in, int n_out, int ncols, void* stream) {
+    return rdna_bc4_dispatch<false>(bc4_w, row_scales, x_f32, y, n_in, n_out, ncols, stream);
+}
+
+bool rdna_bc4_f16_mmv(const void* bc4_w, const float* row_scales, const void* x_f16, float* y,
+                      int n_in, int n_out, int ncols, void* stream) {
+    return rdna_bc4_dispatch<true>(bc4_w, row_scales, x_f16, y, n_in, n_out, ncols, stream);
+}
+
+// ---- Q8_1 Activation Kernels & Opt-In STRATA_BC4_PACK=1 Registry ----
+namespace {
+
+template <bool SPLIT_K>
+__global__ void __launch_bounds__(128) rdna_bc4_q81_gemv_m1_kernel(
+    Bc4Srd8 srd_pod, Bc4Samp4 samp_pod, const float* __restrict__ row_scales,
+    const Q81* __restrict__ x_q81, float* __restrict__ y_out, int n_in, int n_out) {
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t wave_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31;
+    const uint32_t y0      = (blockIdx.x * 4u + wave_id) * 4u;
+    if ((int)y0 >= n_out) return;
+
+    alignas(32) bc4_u32x8 srd = {srd_pod.w[0], srd_pod.w[1], srd_pod.w[2], srd_pod.w[3],
+                                 srd_pod.w[4], srd_pod.w[5], srd_pod.w[6], srd_pod.w[7]};
+    const bc4_u32x4 samp = {samp_pod.s[0], samp_pod.s[1], samp_pod.s[2], samp_pod.s[3]};
+    const __amdgpu_texture_t tex = *reinterpret_cast<const __amdgpu_texture_t*>(&srd);
+
+    const uint32_t k_vec4 = static_cast<uint32_t>(n_in) >> 2;
+    uint32_t c_beg = 0, c_end = k_vec4;
+    if constexpr (SPLIT_K) {
+        const uint32_t chunk = (k_vec4 + gridDim.z - 1u) / gridDim.z;
+        c_beg = blockIdx.z * chunk;
+        c_end = min(k_vec4, c_beg + chunk);
+    }
+    const float v_top = static_cast<float>(y0) + 1.0f;
+    const float v_bot = static_cast<float>(y0) + 3.0f;
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+
+    for (uint32_t c = c_beg + lane; c < c_end; c += 32) {
+        const float u_l = static_cast<float>(c << 2) + 1.0f;
+        const float u_r = static_cast<float>(c << 2) + 3.0f;
+        const bc4_f32x4 tl = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_l, v_top, tex, samp, true, 0, 0);
+        const bc4_f32x4 tr = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_r, v_top, tex, samp, true, 0, 0);
+        const bc4_f32x4 bl = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_l, v_bot, tex, samp, true, 0, 0);
+        const bc4_f32x4 br = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_r, v_bot, tex, samp, true, 0, 0);
+
+        const uint32_t b_idx = c >> 3;
+        const uint32_t off   = (c & 7u) << 2;
+        const Q81& xb = x_q81[b_idx];
+        const float dx = __low2float(xb.ds);
+        const float x0 = static_cast<float>(xb.qs[off + 0]) * dx;
+        const float x1 = static_cast<float>(xb.qs[off + 1]) * dx;
+        const float x2 = static_cast<float>(xb.qs[off + 2]) * dx;
+        const float x3 = static_cast<float>(xb.qs[off + 3]) * dx;
+
+        a0 += tl[3] * x0 + tl[2] * x1 + tr[3] * x2 + tr[2] * x3;
+        a1 += tl[0] * x0 + tl[1] * x1 + tr[0] * x2 + tr[1] * x3;
+        a2 += bl[3] * x0 + bl[2] * x1 + br[3] * x2 + br[2] * x3;
+        a3 += bl[0] * x0 + bl[1] * x1 + br[0] * x2 + br[1] * x3;
+    }
+    a0 = wsum32(a0); a1 = wsum32(a1); a2 = wsum32(a2); a3 = wsum32(a3);
+    if (lane == 0) {
+        const float4 sc = *reinterpret_cast<const float4*>(row_scales + y0);
+        if constexpr (SPLIT_K) {
+            atomicAdd(&y_out[y0 + 0], a0 * sc.x);
+            atomicAdd(&y_out[y0 + 1], a1 * sc.y);
+            atomicAdd(&y_out[y0 + 2], a2 * sc.z);
+            atomicAdd(&y_out[y0 + 3], a3 * sc.w);
+        } else {
+            y_out[y0 + 0] = a0 * sc.x;
+            y_out[y0 + 1] = a1 * sc.y;
+            y_out[y0 + 2] = a2 * sc.z;
+            y_out[y0 + 3] = a3 * sc.w;
+        }
+    }
+#else
+    (void)srd_pod; (void)samp_pod; (void)row_scales; (void)x_q81; (void)y_out; (void)n_in; (void)n_out;
+#endif
+}
+
+template <bool SPLIT_K>
+__global__ void __launch_bounds__(128) rdna_bc4_q81_wmma_kernel(
+    Bc4Srd8 srd_pod, Bc4Samp4 samp_pod, const float* __restrict__ row_scales,
+    const Q81* __restrict__ x_q81, float* __restrict__ y_out, int n_in, int n_out, int ncols) {
+#if (defined(__gfx1200__) || defined(__gfx1201__)) && defined(__HIP_DEVICE_COMPILE__)
+    const uint32_t wave_id = threadIdx.x >> 5;
+    const uint32_t lane    = threadIdx.x & 31;
+    const uint32_t hi      = lane >> 4;
+    const uint32_t l16     = lane & 15;
+    const uint32_t n0      = (blockIdx.x * 4u + wave_id) * 16u;
+    const uint32_t m0      = blockIdx.y * 16u;
+    if ((int)n0 >= n_out || (int)m0 >= ncols) return;
+
+    alignas(32) bc4_u32x8 srd = {srd_pod.w[0], srd_pod.w[1], srd_pod.w[2], srd_pod.w[3],
+                                 srd_pod.w[4], srd_pod.w[5], srd_pod.w[6], srd_pod.w[7]};
+    const bc4_u32x4 samp = {samp_pod.s[0], samp_pod.s[1], samp_pod.s[2], samp_pod.s[3]};
+    const __amdgpu_texture_t tex = *reinterpret_cast<const __amdgpu_texture_t*>(&srd);
+
+    __shared__ _Float16 sW[4][16][16];
+    const uint32_t rpair = lane >> 2;
+    const uint32_t cblk  = (lane & 3) << 2;
+    const float v_coord  = static_cast<float>(n0 + rpair * 2u) + 1.0f;
+
+    uint32_t k_beg = 0, k_end = static_cast<uint32_t>(n_in);
+    if constexpr (SPLIT_K) {
+        const uint32_t k_steps = static_cast<uint32_t>(n_in) >> 4;
+        const uint32_t chunk = (k_steps + gridDim.z - 1u) / gridDim.z;
+        k_beg = (blockIdx.z * chunk) << 4;
+        k_end = min(static_cast<uint32_t>(n_in), (blockIdx.z * chunk + chunk) << 4);
+    }
+
+    const uint32_t nb_col = static_cast<uint32_t>(n_in) >> 5;
+    bc4_fv8 acc = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    for (uint32_t k0 = k_beg; k0 < k_end; k0 += 16) {
+        const float u_l = static_cast<float>(k0 + cblk) + 1.0f;
+        const float u_r = static_cast<float>(k0 + cblk) + 3.0f;
+        const bc4_f32x4 gl = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_l, v_coord, tex, samp, true, 0, 0);
+        const bc4_f32x4 gr = __builtin_amdgcn_image_gather4_lz_2d_v4f32_f32(0x1, u_r, v_coord, tex, samp, true, 0, 0);
+
+        const uint32_t rA = rpair * 2u;
+        const uint32_t rB = rA + 1u;
+        sW[wave_id][rA][cblk + 0] = (_Float16)gl[3];
+        sW[wave_id][rA][cblk + 1] = (_Float16)gl[2];
+        sW[wave_id][rA][cblk + 2] = (_Float16)gr[3];
+        sW[wave_id][rA][cblk + 3] = (_Float16)gr[2];
+        sW[wave_id][rB][cblk + 0] = (_Float16)gl[0];
+        sW[wave_id][rB][cblk + 1] = (_Float16)gl[1];
+        sW[wave_id][rB][cblk + 2] = (_Float16)gr[0];
+        sW[wave_id][rB][cblk + 3] = (_Float16)gr[1];
+        __builtin_amdgcn_wave_barrier();
+
+        const uint4 b_raw = *reinterpret_cast<const uint4*>(&sW[wave_id][l16][hi * 8]);
+        const bc4_hv8 b_frag = __builtin_bit_cast(bc4_hv8, b_raw);
+
+        bc4_hv8 a_frag = {0, 0, 0, 0, 0, 0, 0, 0};
+        if ((int)(m0 + l16) < ncols) {
+            const Q81& xb = x_q81[(size_t)(m0 + l16) * nb_col + (k0 >> 5)];
+            const float dx = __low2float(xb.ds);
+            const uint32_t qoff = (k0 & 16u) + hi * 8u;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i) a_frag[i] = (_Float16)(static_cast<float>(xb.qs[qoff + i]) * dx);
+        }
+        acc = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32_gfx12(a_frag, b_frag, acc);
+    }
+    const float sc = row_scales[n0 + l16];
+    #pragma unroll
+    for (int r = 0; r < 8; ++r) {
+        const uint32_t m_idx = m0 + hi * 8u + (uint32_t)r;
+        if ((int)m_idx < ncols) {
+            if constexpr (SPLIT_K) {
+                atomicAdd(&y_out[(size_t)m_idx * n_out + (n0 + l16)], acc[r] * sc);
+            } else {
+                y_out[(size_t)m_idx * n_out + (n0 + l16)] = acc[r] * sc;
+            }
+        }
+    }
+#else
+    (void)srd_pod; (void)samp_pod; (void)row_scales; (void)x_q81; (void)y_out; (void)n_in; (void)n_out; (void)ncols;
+#endif
+}
+
+struct Bc4RegEntry {
+    void*  d_bc4    = nullptr;
+    float* d_scales = nullptr;
+    int    n_in     = 0;
+    int    n_out    = 0;
+};
+
+std::mutex g_bc4_mu;
+std::unordered_map<const void*, Bc4RegEntry> g_bc4_reg;
+
+void bc4_rdna4_palette(int8_t e0, int8_t e1, float pal[8]) {
+    const float f0 = (std::max)(-1.0f, static_cast<float>(e0) / 127.0f);
+    const float f1 = (std::max)(-1.0f, static_cast<float>(e1) / 127.0f);
+    pal[0] = f0; pal[1] = f1;
+    if (e0 > e1) {
+        pal[2] = (55.0f * f0 +  9.0f * f1) * (1.0f / 64.0f);
+        pal[3] = (46.0f * f0 + 18.0f * f1) * (1.0f / 64.0f);
+        pal[4] = (37.0f * f0 + 27.0f * f1) * (1.0f / 64.0f);
+        pal[5] = (27.0f * f0 + 37.0f * f1) * (1.0f / 64.0f);
+        pal[6] = (18.0f * f0 + 46.0f * f1) * (1.0f / 64.0f);
+        pal[7] = ( 9.0f * f0 + 55.0f * f1) * (1.0f / 64.0f);
+    } else {
+        pal[2] = (4.0f * f0 + 1.0f * f1) / 5.0f;
+        pal[3] = (3.0f * f0 + 2.0f * f1) / 5.0f;
+        pal[4] = (2.0f * f0 + 3.0f * f1) / 5.0f;
+        pal[5] = (1.0f * f0 + 4.0f * f1) / 5.0f;
+        pal[6] = -1.0f;
+        pal[7] =  1.0f;
+    }
+}
+
+int bc4_min_t_env() {
+    static const int v = []() {
+        const char* e = std::getenv("STRATA_BC4_MIN_T");
+        return (e && e[0]) ? std::atoi(e) : 7;
+    }();
+    return v;
+}
+
+bool bc4_m1_env() {
+    static const bool v = []() {
+        const char* e = std::getenv("STRATA_BC4_M1");
+        return !(e && e[0] == '0');
+    }();
+    return v;
+}
+
+}  // namespace
+
+bool rdna_bc4_pack_enabled() {
+    static const bool on = []() {
+        const char* e = std::getenv("STRATA_BC4_PACK");
+        if (!e || e[0] != '1') return false;
+        if (!rdna_bc4_supported()) return false;
+        std::fprintf(stderr, "strata: STRATA_BC4_PACK=1 active (gfx12 TMU BC4_SNORM 4.0bpw, min_n=%d, min_t=%d, m1=%d)\n",
+                     rdna_bc4_min_n(), bc4_min_t_env(), bc4_m1_env() ? 1 : 0);
+        return true;
+    }();
+    return on;
+}
+
+int rdna_bc4_min_n() {
+    static const int v = []() {
+        const char* e = std::getenv("STRATA_BC4_MIN_N");
+        return (e && e[0]) ? std::atoi(e) : 6144;
+    }();
+    return v;
+}
+
+bool rdna_bc4_pack_from_gguf(int ggml_type, const void* dev_weights, const void* host_gguf_data,
+                             int n_in, int n_out, const char* name) {
+    if (!rdna_bc4_pack_enabled() || !dev_weights || !host_gguf_data) return false;
+    if (n_in <= 0 || (n_in % 128) != 0 || n_out <= 0 || (n_out % 64) != 0) return false;
+    const auto qtype = static_cast<strata::quant::Type>(ggml_type);
+    if (!strata::quant::can_dequant(qtype)) return false;
+
+    const size_t row_bytes = strata::quant::row_bytes(ggml_type, n_in);
+    if (row_bytes == 0) return false;
+
+    const size_t bc4_bytes = (size_t)n_out * (size_t)n_in / 2;
+    std::vector<uint8_t> h_bc4(bc4_bytes, 0);
+    std::vector<float> h_scales((size_t)n_out, 1.0f);
+    std::vector<float> rows4((size_t)4 * (size_t)n_in);
+
+    const uint8_t* src_base = static_cast<const uint8_t*>(host_gguf_data);
+    const uint32_t kb = (uint32_t)n_in / 4u;
+
+    for (int r0 = 0; r0 < n_out; r0 += 4) {
+        for (int dr = 0; dr < 4; ++dr) {
+            float* dst_row = rows4.data() + (size_t)dr * (size_t)n_in;
+            if (!strata::quant::dequant_row(qtype, src_base + (size_t)(r0 + dr) * row_bytes, dst_row, n_in)) {
+                return false;
+            }
+            float amax = 0.0f;
+            for (int c = 0; c < n_in; ++c) amax = (std::max)(amax, std::fabs(dst_row[c]));
+            const float sc = (amax > 0.0f) ? amax : 1.0f;
+            h_scales[(size_t)(r0 + dr)] = sc;
+            const float inv_sc = 1.0f / sc;
+            for (int c = 0; c < n_in; ++c) dst_row[c] = (std::max)(-1.0f, (std::min)(1.0f, dst_row[c] * inv_sc));
+        }
+
+        for (uint32_t c0 = 0; c0 < (uint32_t)n_in; c0 += 4u) {
+            float blk[16];
+            float mn = 1e30f, mx = -1e30f;
+            for (int dr = 0; dr < 4; ++dr) {
+                const float* rp = rows4.data() + (size_t)dr * (size_t)n_in + c0;
+                for (int dc = 0; dc < 4; ++dc) {
+                    const float v = rp[dc];
+                    blk[dr * 4 + dc] = v;
+                    mn = (std::min)(mn, v);
+                    mx = (std::max)(mx, v);
+                }
+            }
+            int i0 = (std::max)(-127, (std::min)(127, (int)std::lrint(mx * 127.0f)));
+            int i1 = (std::max)(-127, (std::min)(127, (int)std::lrint(mn * 127.0f)));
+            if (i0 == i1) { if (i0 < 127) i0++; else i1--; }
+            if (i0 < i1) std::swap(i0, i1);
+            int8_t best_e0 = (int8_t)i0, best_e1 = (int8_t)i1;
+            float pal0[8];
+            bc4_rdna4_palette(best_e0, best_e1, pal0);
+            uint64_t best_bits = 0;
+            float best_err = 0.0f;
+            for (int j = 0; j < 16; ++j) {
+                int best_k = 0;
+                float best_d = std::fabs(blk[j] - pal0[0]);
+                for (int k = 1; k < 8; ++k) {
+                    const float d = std::fabs(blk[j] - pal0[k]);
+                    if (d < best_d) { best_d = d; best_k = k; }
+                }
+                best_bits |= (uint64_t)best_k << (3 * j);
+                best_err += best_d * best_d;
+            }
+            // Mode 1 outlier check
+            float in_mn = 1e30f, in_mx = -1e30f;
+            int n_in_blk = 0;
+            for (int j = 0; j < 16; ++j) {
+                if (std::fabs(blk[j]) < 0.85f) {
+                    in_mn = (std::min)(in_mn, blk[j]);
+                    in_mx = (std::max)(in_mx, blk[j]);
+                    ++n_in_blk;
+                }
+            }
+            if (n_in_blk >= 2 && n_in_blk < 16) {
+                int m1_0 = (std::max)(-127, (std::min)(127, (int)std::lrint(in_mn * 127.0f)));
+                int m1_1 = (std::max)(-127, (std::min)(127, (int)std::lrint(in_mx * 127.0f)));
+                if (m1_0 > m1_1) std::swap(m1_0, m1_1);
+                float pal1[8];
+                bc4_rdna4_palette((int8_t)m1_0, (int8_t)m1_1, pal1);
+                uint64_t bits1 = 0;
+                float err1 = 0.0f;
+                for (int j = 0; j < 16; ++j) {
+                    int best_k = 0;
+                    float best_d = std::fabs(blk[j] - pal1[0]);
+                    for (int k = 1; k < 8; ++k) {
+                        const float d = std::fabs(blk[j] - pal1[k]);
+                        if (d < best_d) { best_d = d; best_k = k; }
+                    }
+                    bits1 |= (uint64_t)best_k << (3 * j);
+                    err1 += best_d * best_d;
+                }
+                if (err1 < best_err) {
+                    best_e0 = (int8_t)m1_0; best_e1 = (int8_t)m1_1; best_bits = bits1;
+                }
+            }
+            uint8_t* dst = h_bc4.data() + ((size_t)(r0 / 4) * kb + (c0 / 4u)) * 8u;
+            dst[0] = (uint8_t)best_e0;
+            dst[1] = (uint8_t)best_e1;
+            for (int b = 0; b < 6; ++b) dst[2 + b] = (uint8_t)((best_bits >> (8 * b)) & 0xFFu);
+        }
+    }
+
+    void* d_bc4 = nullptr;
+    float* d_scales = nullptr;
+    if (cudaMalloc(&d_bc4, bc4_bytes) != cudaSuccess ||
+        cudaMalloc(&d_scales, (size_t)n_out * sizeof(float)) != cudaSuccess) {
+        if (d_bc4) (void)cudaFree(d_bc4);
+        if (d_scales) (void)cudaFree(d_scales);
+        return false;
+    }
+    if ((reinterpret_cast<uintptr_t>(d_bc4) & 255u) != 0 ||
+        cudaMemcpy(d_bc4, h_bc4.data(), bc4_bytes, cudaMemcpyHostToDevice) != cudaSuccess ||
+        cudaMemcpy(d_scales, h_scales.data(), (size_t)n_out * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) {
+        (void)cudaFree(d_bc4);
+        (void)cudaFree(d_scales);
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_bc4_mu);
+        auto it = g_bc4_reg.find(dev_weights);
+        if (it != g_bc4_reg.end()) {
+            (void)cudaFree(it->second.d_bc4);
+            (void)cudaFree(it->second.d_scales);
+        }
+        g_bc4_reg[dev_weights] = Bc4RegEntry{d_bc4, d_scales, n_in, n_out};
+    }
+    std::fprintf(stderr, "strata: BC4 packed %s (%dx%d, %.2f MiB)\n",
+                 name ? name : "?", n_out, n_in, (double)bc4_bytes / (1024.0 * 1024.0));
+    return true;
+}
+
+void rdna_bc4_unpack(const void* dev_weights) {
+    std::lock_guard<std::mutex> lk(g_bc4_mu);
+    auto it = g_bc4_reg.find(dev_weights);
+    if (it != g_bc4_reg.end()) {
+        (void)cudaFree(it->second.d_bc4);
+        (void)cudaFree(it->second.d_scales);
+        g_bc4_reg.erase(it);
+    }
+}
+
+void rdna_bc4_unpack_all() {
+    std::lock_guard<std::mutex> lk(g_bc4_mu);
+    for (auto& kv : g_bc4_reg) {
+        (void)cudaFree(kv.second.d_bc4);
+        (void)cudaFree(kv.second.d_scales);
+    }
+    g_bc4_reg.clear();
+}
+
+bool rdna_bc4_q81_mmvq(const void* dev_weights, const void* x_q8_1, float* y,
+                       int n_in, int n_out, int ncols, void* stream) {
+    if (!rdna_bc4_pack_enabled() || !dev_weights || !x_q8_1 || !y || ncols < 1) return false;
+    if (ncols == 1) {
+        if (!bc4_m1_env() || n_out < 6144) return false;
+    } else if (ncols < bc4_min_t_env()) {
+        return false;
+    }
+    Bc4RegEntry ent{};
+    {
+        std::lock_guard<std::mutex> lk(g_bc4_mu);
+        auto it = g_bc4_reg.find(dev_weights);
+        if (it == g_bc4_reg.end() || it->second.n_in != n_in || it->second.n_out != n_out) return false;
+        ent = it->second;
+    }
+
+    const Bc4Srd8 srd = make_bc4_srd(ent.d_bc4, static_cast<uint32_t>(n_in), static_cast<uint32_t>(n_out));
+    const Bc4Samp4 samp = make_bc4_samp();
+    cudaStream_t s = (cudaStream_t) stream;
+    const auto* xq = static_cast<const Q81*>(x_q8_1);
+
+    if (ncols == 1) {
+        const unsigned gx = (unsigned)(n_out / 16);
+        rdna_bc4_q81_gemv_m1_kernel<false><<<gx, 128, 0, s>>>(
+            srd, samp, ent.d_scales, xq, y, n_in, n_out);
+    } else {
+        const unsigned gx = (unsigned)(n_out / 64);
+        const unsigned gy = (unsigned)((ncols + 15) / 16);
+        unsigned sk = 1;
+        if (gx * gy < 192 && n_in >= 1024) {
+            sk = (192u + gx * gy - 1u) / (gx * gy);
+            if (sk > 8u) sk = 8u;
+            while (sk > 1u && ((unsigned)(n_in >> 4) / sk) < 16u) sk >>= 1;
+        }
+        if (sk > 1) {
+            (void)cudaMemsetAsync(y, 0, (size_t)ncols * n_out * sizeof(float), s);
+            rdna_bc4_q81_wmma_kernel<true><<<dim3(gx, gy, sk), 128, 0, s>>>(
+                srd, samp, ent.d_scales, xq, y, n_in, n_out, ncols);
+        } else {
+            rdna_bc4_q81_wmma_kernel<false><<<dim3(gx, gy), 128, 0, s>>>(
+                srd, samp, ent.d_scales, xq, y, n_in, n_out, ncols);
+        }
+    }
+    return true;
+}
+
 #else
 
 bool rdna_q6k_enabled() { return false; }
@@ -1049,6 +1736,15 @@ bool rdna_kq_mmvq2(int, const void*, const void*, float*, int, int, int, void*, 
 bool rdna_q80_wmma_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q80_dpp_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
 bool rdna_q6k_f32_mmv(const void*, const float*, float*, int, int, int, void*) { return false; }
+bool rdna_bc4_supported() { return false; }
+bool rdna_bc4_pack_enabled() { return false; }
+int  rdna_bc4_min_n() { return 6144; }
+bool rdna_bc4_pack_from_gguf(int, const void*, const void*, int, int, const char*) { return false; }
+void rdna_bc4_unpack(const void*) {}
+void rdna_bc4_unpack_all() {}
+bool rdna_bc4_q81_mmvq(const void*, const void*, float*, int, int, int, void*) { return false; }
+bool rdna_bc4_f32_mmv(const void*, const float*, const float*, float*, int, int, int, void*) { return false; }
+bool rdna_bc4_f16_mmv(const void*, const float*, const void*, float*, int, int, int, void*) { return false; }
 
 #endif
 
